@@ -344,3 +344,23 @@ index ad4490f..5b3afe8 100644
  		ktime_us_delta(ktime_get(), start));
  	return 0;
  }
+
+--- a/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
++++ b/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
+@@ -1081,10 +1081,13 @@
+ 
+ static unsigned int k11t_bl_level(unsigned int level)
+ {
+-	if (level <= K11T_BL_DIM || !READ_ONCE(k11t_hbm) ||
+-	    READ_ONCE(k11t_hbm_hot) || get_dsi_doze_state())
++	if (level <= K11T_BL_DIM || get_dsi_doze_state())
+ 		return level;
+-	return K11T_BL_HBM;
++	if (READ_ONCE(k11t_hbm) && !READ_ONCE(k11t_hbm_hot))
++		return K11T_BL_HBM;
++	/* agate: display_id_0.xml maps slider 255 -> 0.4998779 (1023/2047).
++	 * Scale 16..1023 smoothly onto the panel's full normal 16..2047 (0x7FF) range. */
++	return min(level * 2U - K11T_BL_DIM, 0x7FFU);
+ }
+ 
+ /* Sends the level in force again when HBM or the heat has changed it. */
