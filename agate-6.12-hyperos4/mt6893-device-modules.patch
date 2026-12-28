@@ -1,3 +1,18 @@
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_aal.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_aal.c
+index 5c3f5ac..b30eb8a 100755
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_aal.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_disp_aal.c
+@@ -590,7 +590,9 @@ int led_brightness_changed_event_to_aal(struct notifier_block *nb, unsigned long
+ 		if (led_conf->led_type == LED_TYPE_ATOMIC)
+ 			break;
+ 
+-		led_conf->aal_enable = 1;
++		/* agate 6.12: AAL userspace does not call back into mtk_leds_brightness_set,
++		 * so setting aal_enable=1 causes leds-mtk to drop all brightness writes. */
++		led_conf->aal_enable = 0;
+ 		aal_data = comp_to_aal(comp);
+ 		if (pq_data->new_persist_property[DISP_PQ_GAMMA_SILKY_BRIGHTNESS] &&
+ 			((aal_data->primary_data->relay_state == 0))) {
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
 index c4ba17b..15a9e3f 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
@@ -60,10 +75,10 @@ index fc26373..ff7e9c3 100755
  	return drm_ioctl(filp, cmd, arg);
  }
 diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
-index b01d78c..cf832d5 100644
+index b01d78c..ce26bd2 100644
 --- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
 +++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
-@@ -5902,6 +5902,79 @@ int mtk_layering_rule_ioctl_v414(struct drm_device *dev, void __user *argp)
+@@ -5902,6 +5902,86 @@ int mtk_layering_rule_ioctl_v414(struct drm_device *dev, void __user *argp)
  	return 0;
  }
  
@@ -121,7 +136,7 @@ index b01d78c..cf832d5 100644
 +			info.gles_tail[0] = info.layer_num[0] - 1;
 +		}
 +		if (v419_ok_logged < 3) {
-+			v419_ok_logged++;
++		v419_ok_logged++;
 +			pr_err("V419OK: ret=%d out_hrt=%d wt=%u hidx=%u gh0=%d gt0=%d\n",
 +				ret, info.hrt_num, info.hrt_weight, info.hrt_idx,
 +				info.gles_head[0], info.gles_tail[0]);
@@ -190,6 +205,45 @@ index 1963a7e..649325e 100755
  #if IS_ENABLED(CONFIG_COMPAT)
  int mtk_layering_rule_ioctl_compat(struct file *file, unsigned int cmd,
  	unsigned long arg);
+diff --git a/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c b/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
+index 68a7d79..18fad94 100644
+--- a/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
++++ b/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
+@@ -1081,10 +1081,13 @@ static unsigned int k11t_bl_sent;
+ 
+ static unsigned int k11t_bl_level(unsigned int level)
+ {
+-	if (level <= K11T_BL_DIM || !READ_ONCE(k11t_hbm) ||
+-	    READ_ONCE(k11t_hbm_hot) || get_dsi_doze_state())
++	if (level <= K11T_BL_DIM || get_dsi_doze_state())
+ 		return level;
+-	return K11T_BL_HBM;
++	if (READ_ONCE(k11t_hbm) && !READ_ONCE(k11t_hbm_hot))
++		return K11T_BL_HBM;
++	/* agate: display_id_0.xml maps slider 255 -> 0.4998779 (1023/2047).
++	 * Scale 16..1023 smoothly onto the panel's full normal 16..2047 (0x7FF) range. */
++	return min(level * 2U - K11T_BL_DIM, 0x7FFU);
+ }
+ 
+ /* Sends the level in force again when HBM or the heat has changed it. */
+@@ -1447,7 +1450,7 @@ static int mode_switch(struct drm_panel *panel, struct drm_connector *connector,
+ static int lcm_setbacklight_control(struct drm_panel *panel, unsigned int level)
+ {
+ 
+-	char bl_tb[] = {0x51, 0x07, 0xff};
++	static char bl_tb[] = {0x51, 0x07, 0xff};
+ 	unsigned int last = lcm_bl_level;
+ 	int ret = 0;
+ 
+@@ -1476,7 +1479,7 @@ static int lcm_setbacklight_control(struct drm_panel *panel, unsigned int level)
+ 	cmd_msg.tx_buf[0] = bl_tb;
+ 	cmd_msg.tx_len[0] = 3;
+ 
+-	ret = mtk_ddic_dsi_send_cmd(&cmd_msg, false);
++	ret = mtk_ddic_dsi_send_cmd(&cmd_msg, true);
+ 	if (ret != 0) {
+ 		pr_err("%s mtk_ddic_dsi_send_cmd error\n", __func__);
+ 		lcm_bl_level = last;
 diff --git a/drivers/input/misc/aw8697_haptic/aw8697.c b/drivers/input/misc/aw8697_haptic/aw8697.c
 index d7dde9a..ca9a842 100644
 --- a/drivers/input/misc/aw8697_haptic/aw8697.c
@@ -257,36 +311,11 @@ index fea3c2f..928a2e7 100644
  	switch (cmd) {
  	case COMPAT_VCU_SET_OBJECT:
  	case VCU_GET_OBJECT:
-diff --git a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
-index c2ee068..bed9621 100644
---- a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
-+++ b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
-@@ -26,7 +26,7 @@
-  * =============================================================================
-  */
- 
--#define MAX_IPI_MSG_BUF_SIZE     (240) /* SHARE_BUF_SIZE - 16 */
-+#define MAX_IPI_MSG_BUF_SIZE     (112) /* Match agate A12 audio.primary.mt6893.so ipi_msg_t (112 B) */
- #define IPI_MSG_HEADER_SIZE      (16)
- #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
- 
-diff --git a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
-index ad4490f..5b3afe8 100644
---- a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
-+++ b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
-@@ -2238,7 +2238,8 @@ static int xmusb350_charger_probe(struct i2c_client *client)
- 	if (chip->usb_psy)
- 		chip->mt_chg = power_supply_get_drvdata(chip->usb_psy);
- 
--	xmusb350_set_usbsw_state(chip, USBSW_CHG);
-+	/* agate 6.12: do not force BC11 switch to CHG during probe (drops USB data/adb) */
-+	xmusb350_set_usbsw_state(chip, USBSW_USB);
- 	rc = xmusb350_parse_dt(chip);
- 	if (rc) {
- 		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);
+diff --git a/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c b/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c
+index 8325bdf..55af9df 100644
 --- a/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c
 +++ b/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c
-@@ -145,14 +145,20 @@
+@@ -145,14 +145,20 @@ static void adsp_logger_init_handler(int id, void *data, unsigned int len)
  		return;
  	}
  	if (len > sizeof(unsigned int)) {
@@ -315,9 +344,11 @@ index ad4490f..5b3afe8 100644
  	}
  
  	/* send work to initialize logger*/
+diff --git a/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c b/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c
+index bcb9d28..9299979 100644
 --- a/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c
 +++ b/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c
-@@ -306,7 +306,7 @@
+@@ -306,7 +306,7 @@ int adsp_core0_resume(void)
  			return -ETIME;
  		}
  	}
@@ -326,7 +357,7 @@ index ad4490f..5b3afe8 100644
  		ktime_us_delta(ktime_get(), start));
  	return 0;
  }
-@@ -349,7 +349,7 @@
+@@ -349,7 +349,7 @@ int adsp_core1_suspend(void)
  		/* notify another core suspend done */
  		wake_up(&adsp_waitq);
  	}
@@ -335,7 +366,7 @@ index ad4490f..5b3afe8 100644
  		ktime_us_delta(ktime_get(), start));
  	return 0;
  ERROR:
-@@ -384,7 +384,7 @@
+@@ -384,7 +384,7 @@ int adsp_core1_resume(void)
  		adsp_awake_unlock(ADSP_A_ID);
  
  	}
@@ -344,23 +375,48 @@ index ad4490f..5b3afe8 100644
  		ktime_us_delta(ktime_get(), start));
  	return 0;
  }
-
---- a/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
-+++ b/drivers/gpu/drm/panel/panel-k11t-42-02-0a-dsc-cmd.c
-@@ -1081,10 +1081,13 @@
+diff --git a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
+index c2ee068..bed9621 100644
+--- a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
++++ b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
+@@ -26,7 +26,7 @@
+  * =============================================================================
+  */
  
- static unsigned int k11t_bl_level(unsigned int level)
- {
--	if (level <= K11T_BL_DIM || !READ_ONCE(k11t_hbm) ||
--	    READ_ONCE(k11t_hbm_hot) || get_dsi_doze_state())
-+	if (level <= K11T_BL_DIM || get_dsi_doze_state())
- 		return level;
--	return K11T_BL_HBM;
-+	if (READ_ONCE(k11t_hbm) && !READ_ONCE(k11t_hbm_hot))
-+		return K11T_BL_HBM;
-+	/* agate: display_id_0.xml maps slider 255 -> 0.4998779 (1023/2047).
-+	 * Scale 16..1023 smoothly onto the panel's full normal 16..2047 (0x7FF) range. */
-+	return min(level * 2U - K11T_BL_DIM, 0x7FFU);
- }
+-#define MAX_IPI_MSG_BUF_SIZE     (240) /* SHARE_BUF_SIZE - 16 */
++#define MAX_IPI_MSG_BUF_SIZE     (112) /* Match agate A12 audio.primary.mt6893.so ipi_msg_t (112 B) */
+ #define IPI_MSG_HEADER_SIZE      (16)
+ #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
  
- /* Sends the level in force again when HBM or the heat has changed it. */
+diff --git a/drivers/misc/mediatek/vow/ver02_legacy/vow.c b/drivers/misc/mediatek/vow/ver02_legacy/vow.c
+index 19bf52f..0e05776 100644
+--- a/drivers/misc/mediatek/vow/ver02_legacy/vow.c
++++ b/drivers/misc/mediatek/vow/ver02_legacy/vow.c
+@@ -785,7 +785,12 @@ static bool vow_service_SendSpeakerModel(int slot, bool release_flag)
+ 				     __func__, slot);
+ 			return ret;
+ 		}
+-		vow_ipi_buf[0] = VOW_MODEL_SPEAKER;
++		/* agate 6.12: HyperOS 4/Google VoW model (ver 1bd1bfab) faults SCP
++		 * with CAUSE_FAULT_LOAD (mtval 0x4c54ad30) and triggers an infinite
++		 * SCP_EVENT_READY reset loop. Skip sending speaker models to SCP. */
++		pr_info("vow: skipping VOW_SET_MODEL slot %d id %x (prevents SCP reset loop)\n",
++			slot, vowserv.vow_speaker_model[slot].id);
++		return false;
+ 	}
+ 	vow_ipi_buf[1] = vowserv.vow_speaker_model[slot].uuid;
+ 	vow_ipi_buf[2] = scp_get_reserve_mem_phys(VOW_MEM_ID) +
+diff --git a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
+index ad4490f..5b3afe8 100644
+--- a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
++++ b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
+@@ -2238,7 +2238,8 @@ static int xmusb350_charger_probe(struct i2c_client *client)
+ 	if (chip->usb_psy)
+ 		chip->mt_chg = power_supply_get_drvdata(chip->usb_psy);
+ 
+-	xmusb350_set_usbsw_state(chip, USBSW_CHG);
++	/* agate 6.12: do not force BC11 switch to CHG during probe (drops USB data/adb) */
++	xmusb350_set_usbsw_state(chip, USBSW_USB);
+ 	rc = xmusb350_parse_dt(chip);
+ 	if (rc) {
+ 		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);

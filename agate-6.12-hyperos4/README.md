@@ -14,7 +14,9 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
   - `audio_messenger_ipi.h`: lower `MAX_IPI_MSG_BUF_SIZE` from 240 to 112 so `audio_ipi.ko` matches stock 32-bit `audio.primary.mt6893.so` instead of smashing its stack.
   - `mtk_drm_crtc.c`: add the `SKIP_CONFIG` atomic CRTC property that `hwcomposer.mt6893.so` looks for.
   - `mtk_drm_drv.c`, `mtk_layering_rule_base.{h,c}`: add 4.19 `DRM_IOCTL_MTK_LAYERING_RULE` support (`0xc0a86445`, 168 bytes, `LYE_CRTC=4`, 60-byte layer config), normalize unused display slots with `gles_head == gles_tail == 0` to `-1/-1` so `check_disp_info()` doesn't fail on `disp:3`, and force `CLIENT` (GPU) composition (`gles_head=0, gles_tail=layer_num-1`) to avoid HWC/AFBC overlay flicker.
-  - `panel-k11t-42-02-0a-dsc-cmd.c`: scale normal backlight levels `16..1023` onto the panel's full normal `16..2047` (`0x7FF`) range inside `k11t_bl_level()`, keeping `<= 16`, doze, and HBM (`0xFFF`) intact. `display_id_0.xml` caps slider 100% at `0.4998779` (`1023/2047`).
+  - `panel-k11t-42-02-0a-dsc-cmd.c`: scale normal backlight levels `16..1023` onto the panel's full normal `16..2047` (`0x7FF`) range inside `k11t_bl_level()` (keeping `<= 16`, doze, and HBM `0xFFF` intact), make `bl_tb` `static`, and send `0x51` with blocking `mtk_ddic_dsi_send_cmd(&cmd_msg, true)`.
+  - `mtk_disp_aal.c`: keep `led_conf->aal_enable = 0` on `LED_BRIGHTNESS_CHANGED`. On 6.12, AAL userspace never calls back into `mtk_leds_brightness_set()`, so setting `aal_enable = 1` made `leds-mtk.c` silently drop every brightness write.
+  - `ver02_legacy/vow.c`: return `false` in `vow_service_SendSpeakerModel()` instead of sending `VOW_SET_MODEL`. The HyperOS 4 / Google hotword model (`ver 1bd1bfab`) faults `agate` SCP with `CAUSE_FAULT_LOAD` and puts it into an infinite reset loop.
   - `xmusb350.c`: switch probe default from `USBSW_CHG` to `USBSW_USB` so `agate_charger.ko` stops killing USB data/adb on probe.
   - `mtk_vcu.c`: handle 32-bit `vpud`'s 88-byte `share_obj` ioctls (`0xc058760a` / `0x40587600`) in `mtk_vcu_unlocked_compat_ioctl()` and clear the trailing 16 bytes on get. Kills the `[VCU] Invalid cmd_number` / `ipi get return -1` log flood.
   - `adsp_logger.c`, `adsp_platform_driver.c`: cap logger resync retries to 3 per core so it doesn't loop at 10 Hz forever, and lower `done elapse` from `pr_info` to `pr_debug`.
@@ -34,7 +36,8 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
 ## Notes
 
 - Reverted the two `disp_param` `genfscon` lines from `v9` — `displayfeature` already drives `crc[07]: 0` through `/dev/mi_display/disp_feature`.
-- Live fixes to bake into the next `system_ext` / `boot` repack: `persist.sys.stability.PrereadEnable=false` (stops `iorapd` restart loop when `/dev/iorap_dev` is missing), and stop `ver02_legacy/vow.c` from re-sending crashing VoW slot `0` on every `SCP_EVENT_READY` (causes `CAUSE_FAULT_LOAD` SCP reset loop).
+- Marked `service iorapd` as `disabled` and commented out its `PrereadEnable=true` trigger in `system_ext/etc/init/init.launch_boost.rc` (`/dev/iorap_dev` is absent on 6.12, so it was restarting every 5s).
+- For MLBB 120 Hz on Android 17 (default `ro.surface_flinger.game_default_frame_rate_override=60`): `cmd game set --fps 120 com.mobile.legends` + `cmd game mode custom com.mobile.legends`.
 
 - Everything here is for the 6.12 bring-up only. The earlier HyperOS 4 ROM port bits (overlays, `ImsService`, patched `MiuiCamera`, `libion.so`, `libutils.so`, etc.) live in the ROM images, not here.
 - Credits to `akifakif32` for the MT6893 6.12 kernel/device trees and `@Sillycat_420` for the visual/blur reference.
