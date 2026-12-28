@@ -389,20 +389,22 @@ index c2ee068..bed9621 100644
  #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
  
 diff --git a/drivers/misc/mediatek/vow/ver02_legacy/vow.c b/drivers/misc/mediatek/vow/ver02_legacy/vow.c
-index 19bf52f..0e05776 100644
+index 19bf52f..9b69a52 100644
 --- a/drivers/misc/mediatek/vow/ver02_legacy/vow.c
 +++ b/drivers/misc/mediatek/vow/ver02_legacy/vow.c
-@@ -785,7 +785,12 @@ static bool vow_service_SendSpeakerModel(int slot, bool release_flag)
+@@ -785,7 +785,14 @@ static bool vow_service_SendSpeakerModel(int slot, bool release_flag)
  				     __func__, slot);
  			return ret;
  		}
 -		vow_ipi_buf[0] = VOW_MODEL_SPEAKER;
 +		/* agate 6.12: HyperOS 4/Google VoW model (ver 1bd1bfab) faults SCP
 +		 * with CAUSE_FAULT_LOAD (mtval 0x4c54ad30) and triggers an infinite
-+		 * SCP_EVENT_READY reset loop. Skip sending speaker models to SCP. */
-+		pr_info("vow: skipping VOW_SET_MODEL slot %d id %x (prevents SCP reset loop)\n",
-+			slot, vowserv.vow_speaker_model[slot].id);
-+		return false;
++		 * SCP_EVENT_READY reset loop. Skip sending speaker models to SCP,
++		 * and return true so sound_trigger_hw does not fail and restart
++		 * vendor.audio-hal / audioserver every 5s. */
++		pr_info_once("vow: skipping VOW_SET_MODEL slot %d id %x (prevents SCP reset loop)\n",
++			     slot, vowserv.vow_speaker_model[slot].id);
++		return true;
  	}
  	vow_ipi_buf[1] = vowserv.vow_speaker_model[slot].uuid;
  	vow_ipi_buf[2] = scp_get_reserve_mem_phys(VOW_MEM_ID) +
