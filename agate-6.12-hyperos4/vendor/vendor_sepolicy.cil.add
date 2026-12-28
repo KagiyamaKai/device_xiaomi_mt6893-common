@@ -2,3 +2,7 @@
 (allow domain vendor_mtk_gpu_prop (file (read getattr map open)))
 (allowx appdomain proc_perfmgr (ioctl file (0x6718)))
 (allowx surfaceflinger_31_0 proc_perfmgr (ioctl file (0x671d)))
+(allowx appdomain proc_perfmgr (ioctl file (0x6717)))
+(allowx system_server_31_0 proc_perfmgr (ioctl file (0x6717)))
+(genfscon sysfs /devices/platform/soc/14116000.dispsys_config/drm/card0/card0-DSI-1/disp_param (u object_r vendor_sysfs_displayfeature ((s0) (s0))))
+(genfscon sysfs /devices/virtual/mi_display/disp_feature/disp_param (u object_r vendor_sysfs_displayfeature ((s0) (s0))))
