@@ -114,11 +114,18 @@ index b01d78c..cf832d5 100644
 +	if (ret < 0)
 +		DDPPR_ERR("layering_rule_start (4.19 HWC) error:%d hrt_num:%d\n",
 +			ret, info.hrt_num);
-+	else if (v419_ok_logged < 3) {
-+		v419_ok_logged++;
-+		pr_err("V419OK: ret=%d out_hrt=%d wt=%u hidx=%u gh0=%d gt0=%d\n",
-+			ret, info.hrt_num, info.hrt_weight, info.hrt_idx,
-+			info.gles_head[0], info.gles_tail[0]);
++	else {
++		/* agate 6.12: force CLIENT (GPU) composition to prevent HWC/AFBC overlay flicker */
++		if (info.layer_num[0] > 0) {
++			info.gles_head[0] = 0;
++			info.gles_tail[0] = info.layer_num[0] - 1;
++		}
++		if (v419_ok_logged < 3) {
++			v419_ok_logged++;
++			pr_err("V419OK: ret=%d out_hrt=%d wt=%u hidx=%u gh0=%d gt0=%d\n",
++				ret, info.hrt_num, info.hrt_weight, info.hrt_idx,
++				info.gles_head[0], info.gles_tail[0]);
++		}
 +	}
 +
 +	for (i = 0; i < LYE_CRTC && i < LYE_CRTC_V419; i++) {

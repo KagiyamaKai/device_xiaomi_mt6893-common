@@ -22,7 +22,7 @@ Everything I added is under [`agate-6.12-hyperos4/`](agate-6.12-hyperos4/).
   - `aw8697.c`: bounds check `predefined[effect_id]` and `rtp_time[effect_id]` (fixes UBSAN trap on boot)
   - `audio_messenger_ipi.h`: `MAX_IPI_MSG_BUF_SIZE` 240 -> 112 (fixes audio hal stack smash)
   - `mtk_drm_crtc.c`: add `SKIP_CONFIG` atomic CRTC property
-  - `mtk_drm_drv.c`, `mtk_layering_rule_base.{h,c}`: 4.19 `DRM_IOCTL_MTK_LAYERING_RULE` support (`0xc0a86445`, 168 B, `LYE_CRTC=4`) and fix unused `disp:3` `gles_head`/`gles_tail` 0 -> -1
+  - `mtk_drm_drv.c`, `mtk_layering_rule_base.{h,c}`: 4.19 `DRM_IOCTL_MTK_LAYERING_RULE` support (`0xc0a86445`, 168 B, `LYE_CRTC=4`), fix unused `disp:3` `gles_head`/`gles_tail` 0 -> -1, and force `CLIENT` (GPU) composition (`gles_head=0, gles_tail=layer_num-1`) to stop HWC/AFBC overlay flicker
   - `xmusb350.c`: probe default `USBSW_USB` instead of `USBSW_CHG` so `agate_charger.ko` doesn't drop USB data/adb
   - `mtk_vcu.c`: 88-byte `share_obj` compat (`0xc058760a` / `0x40587600`) for 32-bit `vpud`
   - `adsp_logger.c`, `adsp_platform_driver.c`: cap ADSP logger resync retries at 3 per core (stops 10 Hz wakeup loop) and move `done elapse` to `pr_debug`
