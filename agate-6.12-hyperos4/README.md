@@ -1,6 +1,9 @@
 # agate 6.12 fixes (HyperOS 4 / Android 17)
 
-Keeping all the patches and vendor changes I needed to boot HyperOS 4.0.1.0 (Android 17) on Xiaomi 11T (`agate`) with Linux `6.12.97-ksun` and Mali-G77 MC9 `r49p1-03bet0` under enforcing SELinux.
+Keeping all the patches and vendor changes I needed to boot HyperOS 4.0.1.0 (Android 17) on Xiaomi 11T | `agate` with Linux `6.12.97-ksun` and Mali-G77 MC9 `r49p1-03bet0` under enforcing SELinux.
+
+- Donor: Redmi Note 14S (`emerald_r`)
+- Ported for: Xiaomi 11T | `agate`
 
 Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi, Bluetooth, charging + battery %, adb + MTP, no VCU spam, no crashes.
 

@@ -1,6 +1,9 @@
 # Common device tree for Xiaomi MT6893 devices
 
-This branch (`17.0-6.12-agate-hyperos4`) keeps the extra patches and vendor files I needed to boot HyperOS 4.0.1.0 (Android 17) on Xiaomi 11T (`agate`) with Linux `6.12.97-ksun` and Mali-G77 MC9 `r49p1-03bet0` under enforcing SELinux.
+This branch (`17.0-6.12-agate-hyperos4`) keeps the extra patches and vendor files I needed to boot HyperOS 4.0.1.0 (Android 17) on Xiaomi 11T | `agate` with Linux `6.12.97-ksun` and Mali-G77 MC9 `r49p1-03bet0` under enforcing SELinux.
+
+- Donor: Redmi Note 14S (`emerald_r`)
+- Ported for: Xiaomi 11T | `agate`
 
 Everything I added is under [`agate-6.12-hyperos4/`](agate-6.12-hyperos4/).
 
