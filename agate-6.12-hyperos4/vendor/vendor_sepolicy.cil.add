@@ -1,2 +1,4 @@
 (genfscon sysfs /devices/platform/soc/11201000.usb0/usb_role/11201000.usb0-role-switch (u object_r sysfs_usb_nonplat ((s0) (s0))))
 (allow domain vendor_mtk_gpu_prop (file (read getattr map open)))
+(allowx appdomain proc_perfmgr (ioctl file (0x6718)))
+(allowx surfaceflinger_31_0 proc_perfmgr (ioctl file (0x671d)))

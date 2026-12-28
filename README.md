@@ -13,7 +13,8 @@ Everything I added is under [`agate-6.12-hyperos4/`](agate-6.12-hyperos4/).
 - Mali-G77 MC9 r49p1 GLES + Liquid Glass UI
 - Dual SIM (5G + VoLTE), Wi-Fi, Bluetooth
 - Battery stats, charging, adb and MTP at the same time
-- SELinux enforcing, no VCU log spam, no boot crashes
+- Audio (`mt6885-mt6359p` sound card registered at boot)
+- SELinux enforcing, no VCU or ADSP log spam, no boot crashes
 
 ## What's in `agate-6.12-hyperos4/`
 
@@ -24,10 +25,12 @@ Everything I added is under [`agate-6.12-hyperos4/`](agate-6.12-hyperos4/).
   - `mtk_drm_drv.c`, `mtk_layering_rule_base.{h,c}`: 4.19 `DRM_IOCTL_MTK_LAYERING_RULE` support (`0xc0a86445`, 168 B, `LYE_CRTC=4`) and fix unused `disp:3` `gles_head`/`gles_tail` 0 -> -1
   - `xmusb350.c`: probe default `USBSW_USB` instead of `USBSW_CHG` so `agate_charger.ko` doesn't drop USB data/adb
   - `mtk_vcu.c`: 88-byte `share_obj` compat (`0xc058760a` / `0x40587600`) for 32-bit `vpud`
+  - `adsp_logger.c`, `adsp_platform_driver.c`: cap ADSP logger resync retries at 3 per core (stops 10 Hz wakeup loop) and move `done elapse` to `pr_debug`
+  - Note: rebuild `snd-soc-audiodsp-common.ko` and `snd-soc-mtk-common.ko` after changing `audio_messenger_ipi.h` so CRCs match `audio_ipi.ko`
 - `mt6893-modules.patch`: `gen4m` Makefile fix when `M=` is an absolute path
 - `vendor/libgpud_shim.c` + `vendor/build_libgpud_shim.sh`: real `GpuAuxBlitAHardwareBuffer`, `__libcpp_verbose_abort` for VNDK v31, and 213 `gpud*` stubs for `lyriq` Mali r49p1 libs
 - `vendor/mali_r49p1_vendor.prop`: the 56 `ro.vendor.arm.egl.*` / `ro.vendor.arm.gralloc.*` props
-- `vendor/vendor_property_contexts.add`, `vendor/vendor_sepolicy.cil.add`: GPU prop labels/read rule + `11201000.usb0-role-switch` `genfscon`
+- `vendor/vendor_property_contexts.add`, `vendor/vendor_sepolicy.cil.add`: GPU prop labels/read rule, `11201000.usb0-role-switch` `genfscon`, and `proc_perfmgr` ioctl rules (`0x6718`, `0x671d`)
 - `vendor/init.mt6893.usb.rc.snippet`: `sys.usb.controller` and role-switch setup for `11201000.usb0`
 - `vendor/vendor_ramdisk.modules.load`: load list with `agate_charger.ko` re-enabled
 

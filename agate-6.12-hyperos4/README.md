@@ -5,7 +5,7 @@ Keeping all the patches and vendor changes I needed to boot HyperOS 4.0.1.0 (And
 - Donor: Redmi Note 14S (`emerald_r`)
 - Ported for: Xiaomi 11T | `agate`
 
-Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi, Bluetooth, charging + battery %, adb + MTP, no VCU spam, no crashes.
+Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi, Bluetooth, audio (`mt6885-mt6359p`), charging + battery %, adb + MTP, no VCU/ADSP spam, no crashes.
 
 ## Kernel patches
 
@@ -16,6 +16,8 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
   - `mtk_drm_drv.c`, `mtk_layering_rule_base.{h,c}`: add 4.19 `DRM_IOCTL_MTK_LAYERING_RULE` support (`0xc0a86445`, 168 bytes, `LYE_CRTC=4`, 60-byte layer config) and normalize unused display slots with `gles_head == gles_tail == 0` to `-1/-1` so `check_disp_info()` doesn't fail on `disp:3`.
   - `xmusb350.c`: switch probe default from `USBSW_CHG` to `USBSW_USB` so `agate_charger.ko` stops killing USB data/adb on probe.
   - `mtk_vcu.c`: handle 32-bit `vpud`'s 88-byte `share_obj` ioctls (`0xc058760a` / `0x40587600`) in `mtk_vcu_unlocked_compat_ioctl()` and clear the trailing 16 bytes on get. Kills the `[VCU] Invalid cmd_number` / `ipi get return -1` log flood.
+  - `adsp_logger.c`, `adsp_platform_driver.c`: cap logger resync retries to 3 per core so it doesn't loop at 10 Hz forever, and lower `done elapse` from `pr_info` to `pr_debug`.
+  - Rebuild `snd-soc-audiodsp-common.ko` and `snd-soc-mtk-common.ko` against the 112-byte `audio_messenger_ipi.h` so their CRCs match `audio_ipi.ko` and `mt6885-mt6359p` registers on boot.
 - `mt6893-modules.patch`:
   - `connectivity/wlan/core/gen4m/build/connac2x/6893/Makefile`: don't prepend `$(KERNEL_SRC)/` when `M=` is already an absolute path.
 
@@ -24,7 +26,7 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
 - `libgpud_shim.c` + `build_libgpud_shim.sh`: builds `vendor/lib64/libgpud_shim.so` with real `GpuAuxBlitAHardwareBuffer` (so video buffers don't break), `_ZNSt3__122__libcpp_verbose_abortEPKcz` for VNDK v31, and stubs for the 213 `gpud*` hooks imported by `lyriq`'s Mali r49p1 libs. Keep SELinux label `u:object_r:same_process_hal_file:s0`.
 - `mali_r49p1_vendor.prop`: the 56 `ro.vendor.arm.egl.*` / `ro.vendor.arm.gralloc.*` props needed by Mali r49p1.
 - `vendor_property_contexts.add`: labels for `ro.vendor.arm.egl.`, `ro.vendor.arm.gralloc.`, and `vendor.mali.`.
-- `vendor_sepolicy.cil.add`: `genfscon` entry for `11201000.usb0-role-switch` and read rule for `vendor_mtk_gpu_prop`.
+- `vendor_sepolicy.cil.add`: `genfscon` entry for `11201000.usb0-role-switch`, read rule for `vendor_mtk_gpu_prop`, and `proc_perfmgr` ioctl rules (`0x6718`, `0x671d`).
 - `init.mt6893.usb.rc.snippet`: sets `sys.usb.controller` to `11201000.usb0` and writes `device` to `11201000.usb0-role-switch/role`.
 - `vendor_ramdisk.modules.load`: ramdisk load list with `agate_charger.ko` enabled after `charger_class.ko`.
 

@@ -277,3 +277,63 @@ index ad4490f..5b3afe8 100644
  	rc = xmusb350_parse_dt(chip);
  	if (rc) {
  		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);
+--- a/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c
++++ b/drivers/misc/mediatek/adsp_legacy/common/adsp_logger.c
+@@ -145,14 +145,20 @@
+ 		return;
+ 	}
+ 	if (len > sizeof(unsigned int)) {
+-		/* sync error, show error message, add delay for re-sync */
+-		delay = msecs_to_jiffies(100);
+-		pr_err("%s, resync fail msg, id(%u), addr(0x%x), size(0x%x), check:[0x%x, 0x%x, 0x%x, 0x%x, 0x%x]\n",
+-			__func__,
+-			*(ptr + 0), *(ptr + 1),
+-			*(ptr + 2), *(ptr + 3),
+-			*(ptr + 4), *(ptr + 5),
+-			*(ptr + 6), *(ptr + 7));
++		static int fail_cnt[4];
++		unsigned int cid = (*ptr < 4) ? *ptr : 0;
++		/* agate 6.12: cap resync retries so ADSP logger doesn't wake both cores at 10Hz forever */
++		if (++fail_cnt[cid] <= 3) {
++			pr_err("%s, resync fail msg (%d/3), id(%u), addr(0x%x), size(0x%x), check:[0x%x, 0x%x, 0x%x, 0x%x, 0x%x]\n",
++				__func__, fail_cnt[cid],
++				*(ptr + 0), *(ptr + 1),
++				*(ptr + 2), *(ptr + 3),
++				*(ptr + 4), *(ptr + 5),
++				*(ptr + 6), *(ptr + 7));
++		} else {
++			return;
++		}
++		delay = msecs_to_jiffies(500);
+ 	}
+ 
+ 	/* send work to initialize logger*/
+--- a/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c
++++ b/drivers/misc/mediatek/adsp_legacy/mt6885/adsp_platform_driver.c
+@@ -306,7 +306,7 @@
+ 			return -ETIME;
+ 		}
+ 	}
+-	pr_info("%s(), done elapse %lld us", __func__,
++	pr_debug("%s(), done elapse %lld us", __func__,
+ 		ktime_us_delta(ktime_get(), start));
+ 	return 0;
+ }
+@@ -349,7 +349,7 @@
+ 		/* notify another core suspend done */
+ 		wake_up(&adsp_waitq);
+ 	}
+-	pr_info("%s(), done elapse %lld us", __func__,
++	pr_debug("%s(), done elapse %lld us", __func__,
+ 		ktime_us_delta(ktime_get(), start));
+ 	return 0;
+ ERROR:
+@@ -384,7 +384,7 @@
+ 		adsp_awake_unlock(ADSP_A_ID);
+ 
+ 	}
+-	pr_info("%s(), done elapse %lld us", __func__,
++	pr_debug("%s(), done elapse %lld us", __func__,
+ 		ktime_us_delta(ktime_get(), start));
+ 	return 0;
+ }
