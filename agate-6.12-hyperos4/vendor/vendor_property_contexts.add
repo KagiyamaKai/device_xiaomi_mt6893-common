@@ -1,0 +1,4 @@
+vendor.mali.config u:object_r:vendor_mtk_gpu_prop:s0
+ro.vendor.arm.egl.      u:object_r:vendor_mtk_gpu_prop:s0
+ro.vendor.arm.gralloc.  u:object_r:vendor_mtk_gpu_prop:s0
+vendor.mali.            u:object_r:vendor_mtk_gpu_prop:s0

@@ -1,0 +1,24 @@
+49-on boot
+50-    setprop sys.usb.configfs 1
+51:    setprop sys.usb.controller "11201000.usb0"
+52-    setprop vendor.usb.controller ${sys.usb.controller}
+53-    setprop vendor.usb.acm_cnt 0
+--
+960-# 6.12 mtu3_dr.c ignores role=device before gadget_driver is bound; assert it after UDC bind.
+961-on property:sys.usb.state=adb
+962:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
+963-
+964-on property:sys.usb.state=mtp,adb
+965:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
+966-
+967-on property:sys.usb.state=mtp
+968:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
+969-
+970-on property:sys.usb.state=ptp
+971:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
+972-
+973-on property:sys.usb.state=ptp,adb
+974:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
+975-
+976-on property:sys.usb.state=rndis,adb
+977:    write /sys/class/usb_role/11201000.usb0-role-switch/role device
