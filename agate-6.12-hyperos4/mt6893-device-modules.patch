@@ -1,0 +1,279 @@
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+index c4ba17b..15a9e3f 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_crtc.c
+@@ -151,6 +151,7 @@ module_param(debug_drm_prop_force_reset, int, 0644);
+ int debug_channel_bw_flow;
+ module_param(debug_channel_bw_flow, int, 0644);
+ 
++static struct drm_property *mtk_skip_config_prop;
+ static struct mtk_drm_property mtk_crtc_property[CRTC_PROP_MAX] = {
+ 	{DRM_MODE_PROP_ATOMIC, "OVERLAP_LAYER_NUM", 0, ULONG_MAX, 0},
+ 	{DRM_MODE_PROP_ATOMIC, "LAYERING_IDX", 0, ULONG_MAX, 0},
+@@ -2948,6 +2949,9 @@ static int mtk_drm_crtc_set_property(struct drm_crtc *crtc,
+ 		}
+ 	}
+ 
++	if (mtk_skip_config_prop && property == mtk_skip_config_prop)
++		return 0;
++
+ 	DDPPR_ERR("fail to set property:%s %llu\n", property->name, val);
+ 	return -EINVAL;
+ }
+@@ -2976,6 +2980,11 @@ static int mtk_drm_crtc_get_property(struct drm_crtc *crtc,
+ 		}
+ 	}
+ 
++	if (mtk_skip_config_prop && property == mtk_skip_config_prop) {
++		*val = 0;
++		return 0;
++	}
++
+ 	DDPPR_ERR("fail to get property:%s %p\n", property->name, val);
+ 	return -EINVAL;
+ }
+@@ -23339,6 +23348,12 @@ static void mtk_drm_crtc_attach_property(struct drm_crtc *crtc)
+ 						   crtc_prop->val);
+ 		}
+ 	}
++
++	if (!mtk_skip_config_prop)
++		mtk_skip_config_prop = drm_property_create_range(
++			dev, DRM_MODE_PROP_ATOMIC, "SKIP_CONFIG", 0, ULONG_MAX);
++	if (mtk_skip_config_prop)
++		drm_object_attach_property(&crtc->base, mtk_skip_config_prop, 0);
+ }
+ 
+ static int mtk_drm_crtc_init(struct drm_device *drm,
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
+index fc26373..ff7e9c3 100755
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_drv.c
+@@ -11769,6 +11769,9 @@ static long mtk_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+ 	case DRM_IOCTL_MTK_LAYERING_RULE_V414:
+ 		return mtk_layering_rule_ioctl_v414(file_priv->minor->dev,
+ 						    (void __user *)arg);
++	case DRM_IOCTL_MTK_LAYERING_RULE_V419:
++		return mtk_layering_rule_ioctl_v419(file_priv->minor->dev,
++						    (void __user *)arg);
+ 	}
+ 	return drm_ioctl(filp, cmd, arg);
+ }
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
+index b01d78c..cf832d5 100644
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.c
+@@ -5902,6 +5902,79 @@ int mtk_layering_rule_ioctl_v414(struct drm_device *dev, void __user *argp)
+ 	return 0;
+ }
+ 
++/* agate: MTK_LAYERING_RULE from MIUI14 4.19 vendor HWC (0xc0a86445, 168 B) */
++int mtk_layering_rule_ioctl_v419(struct drm_device *dev, void __user *argp)
++{
++	struct drm_mtk_layering_info_v419 old;
++	struct drm_mtk_layering_info info;
++	static int v419_ok_logged;
++	int i, ret;
++
++	BUILD_BUG_ON(sizeof(old) != 0xa8);
++	BUILD_BUG_ON(sizeof(struct drm_mtk_layer_config_v414) != 0x3c);
++
++	if (copy_from_user(&old, argp, sizeof(old)))
++		return -EFAULT;
++
++	memset(&info, 0, sizeof(info));
++	for (i = 0; i < LYE_CRTC && i < LYE_CRTC_V419; i++) {
++		info.input_config[i] = (struct drm_mtk_layer_config *)old.input_config[i];
++		info.disp_mode[i] = old.disp_mode[i];
++		info.disp_mode_idx[i] = old.disp_mode_idx[i];
++		info.layer_num[i] = old.layer_num[i];
++		info.gles_head[i] = old.gles_head[i];
++		info.gles_tail[i] = old.gles_tail[i];
++		/* Unused displays (e.g. disp 3): HWC leaves gles_head/tail=0 */
++		if (info.layer_num[i] == 0 && info.gles_head[i] == 0 && info.gles_tail[i] == 0) {
++			info.gles_head[i] = -1;
++			info.gles_tail[i] = -1;
++		}
++		if (old.layer_num[i] > 0)
++			info.disp_list |= BIT(i);
++	}
++	info.hrt_num = old.hrt_num;
++	info.disp_idx = old.disp_idx;
++	if (old.disp_list)
++		info.disp_list = old.disp_list;
++	info.res_idx = old.res_idx;
++	info.hrt_weight = old.hrt_weight;
++	info.hrt_idx = old.hrt_idx;
++
++	mutex_lock(&layering_rule_lock);
++	layering_rule_v414 = true;
++	ret = layering_rule_start(&info, 0, dev);
++	layering_rule_v414 = false;
++	mutex_unlock(&layering_rule_lock);
++
++	if (ret < 0)
++		DDPPR_ERR("layering_rule_start (4.19 HWC) error:%d hrt_num:%d\n",
++			ret, info.hrt_num);
++	else if (v419_ok_logged < 3) {
++		v419_ok_logged++;
++		pr_err("V419OK: ret=%d out_hrt=%d wt=%u hidx=%u gh0=%d gt0=%d\n",
++			ret, info.hrt_num, info.hrt_weight, info.hrt_idx,
++			info.gles_head[0], info.gles_tail[0]);
++	}
++
++	for (i = 0; i < LYE_CRTC && i < LYE_CRTC_V419; i++) {
++		old.disp_mode[i] = info.disp_mode[i];
++		old.disp_mode_idx[i] = info.disp_mode_idx[i];
++		old.layer_num[i] = info.layer_num[i];
++		old.gles_head[i] = info.gles_head[i];
++		old.gles_tail[i] = info.gles_tail[i];
++	}
++	old.hrt_num = info.hrt_num;
++	old.disp_idx = info.disp_idx;
++	old.disp_list = info.disp_list;
++	old.res_idx = info.res_idx;
++	old.hrt_weight = info.hrt_weight;
++	old.hrt_idx = info.hrt_idx;
++
++	if (copy_to_user(argp, &old, sizeof(old)))
++		return -EFAULT;
++	return 0;
++}
++
+ #if IS_ENABLED(CONFIG_COMPAT)
+ struct drm_mtk_layering_info_32 {
+ 	compat_uptr_t input_config[LYE_CRTC];
+diff --git a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.h b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.h
+index 1963a7e..649325e 100755
+--- a/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.h
++++ b/drivers/gpu/drm/mediatek/mediatek_v2/mtk_layering_rule_base.h
+@@ -287,6 +287,35 @@ struct drm_mtk_layering_info_v414 {
+ 		DRM_MTK_LAYERING_RULE, struct drm_mtk_layering_info_v414)
+ 
+ int mtk_layering_rule_ioctl_v414(struct drm_device *drm, void __user *argp);
++
++/*
++ * agate (MIUI14 4.19 vendor HWC): LYE_CRTC=4, 60-byte layer config (same as
++ * v414), disp_idx/disp_list/res_idx between hrt_num and hrt_weight, no
++ * disp_caps/frame_idx/wb_cfg/exec_reserved_time/dbi_count_cfg.
++ * sizeof == 0xa8 (168) -> ioctl 0xc0a86445.
++ */
++#define LYE_CRTC_V419 4
++
++struct drm_mtk_layering_info_v419 {
++	struct drm_mtk_layer_config_v414 __user *input_config[LYE_CRTC_V419];
++	int disp_mode[LYE_CRTC_V419];
++	int disp_mode_idx[LYE_CRTC_V419];
++	int layer_num[LYE_CRTC_V419];
++	int gles_head[LYE_CRTC_V419];
++	int gles_tail[LYE_CRTC_V419];
++	int hrt_num;
++	__u32 disp_idx;
++	__u32 disp_list;
++	int res_idx;
++	__u32 hrt_weight;
++	__u32 hrt_idx;
++	void __user *mml_cfg[LYE_CRTC_V419];
++};
++
++#define DRM_IOCTL_MTK_LAYERING_RULE_V419	DRM_IOWR(DRM_COMMAND_BASE + \
++		DRM_MTK_LAYERING_RULE, struct drm_mtk_layering_info_v419)
++
++int mtk_layering_rule_ioctl_v419(struct drm_device *drm, void __user *argp);
+ #if IS_ENABLED(CONFIG_COMPAT)
+ int mtk_layering_rule_ioctl_compat(struct file *file, unsigned int cmd,
+ 	unsigned long arg);
+diff --git a/drivers/input/misc/aw8697_haptic/aw8697.c b/drivers/input/misc/aw8697_haptic/aw8697.c
+index d7dde9a..ca9a842 100644
+--- a/drivers/input/misc/aw8697_haptic/aw8697.c
++++ b/drivers/input/misc/aw8697_haptic/aw8697.c
+@@ -3185,25 +3185,31 @@ static int aw8697_haptics_upload_effect(struct input_dev *dev,
+ 		aw8697->is_custom_wave = 0;
+ 
+ 		if (aw8697->effect_id < aw8697->info.effect_id_boundary) {
++			u32 play_rate_us = (aw8697->effect_id < aw8697->effects_count) ?
++				aw8697->predefined[aw8697->effect_id].play_rate_us : 0;
+ 			aw8697->activate_mode = AW8697_HAPTIC_ACTIVATE_RAM_MODE;
+ 			pr_debug("%s: aw8697->effect_id=%d , aw8697->activate_mode = %d\n",
+ 				__func__, aw8697->effect_id, aw8697->activate_mode);
+-			data[1] = aw8697->predefined[aw8697->effect_id].play_rate_us/1000000; /*second data*/
+-			data[2] = aw8697->predefined[aw8697->effect_id].play_rate_us/1000;  /*millisecond data*/
++			data[1] = play_rate_us/1000000; /*second data*/
++			data[2] = play_rate_us/1000;  /*millisecond data*/
+ 		}
+ 		if (aw8697->effect_id >= aw8697->info.effect_id_boundary) {
++			unsigned int rtp_ms = (aw8697->effect_id < ARRAY_SIZE(aw8697->info.rtp_time)) ?
++				aw8697->info.rtp_time[aw8697->effect_id] : 0;
+ 			aw8697->activate_mode = AW8697_HAPTIC_ACTIVATE_RTP_MODE;
+ 			pr_debug("%s: aw8697->effect_id=%d , aw8697->activate_mode = %d\n",
+ 				__func__, aw8697->effect_id, aw8697->activate_mode);
+-			data[1] = aw8697->info.rtp_time[aw8697->effect_id]/1000; /*second data*/
+-			data[2] = aw8697->info.rtp_time[aw8697->effect_id];  /*millisecond data*/
++			data[1] = rtp_ms/1000; /*second data*/
++			data[2] = rtp_ms;  /*millisecond data*/
+ 		}
+ 		if (aw8697->effect_id == CUSTOME_WAVE_ID) {
++			unsigned int rtp_ms = (aw8697->effect_id < ARRAY_SIZE(aw8697->info.rtp_time)) ?
++				aw8697->info.rtp_time[aw8697->effect_id] : 0;
+ 			aw8697->activate_mode = AW8697_HAPTIC_ACTIVATE_RTP_MODE;
+ 			pr_debug("%s: aw8697->effect_id=%d , aw8697->activate_mode = %d\n",
+ 				__func__, aw8697->effect_id, aw8697->activate_mode);
+-			data[1] = aw8697->info.rtp_time[aw8697->effect_id]/1000; /*second data*/
+-			data[2] = aw8697->info.rtp_time[aw8697->effect_id];  /*millisecond data*/
++			data[1] = rtp_ms/1000; /*second data*/
++			data[2] = rtp_ms;  /*millisecond data*/
+ 			aw8697->is_custom_wave = 1;
+ 			rb_init();
+ 		}
+diff --git a/drivers/media/platform/mtk-vcu/mtk_vcu.c b/drivers/media/platform/mtk-vcu/mtk_vcu.c
+index fea3c2f..928a2e7 100644
+--- a/drivers/media/platform/mtk-vcu/mtk_vcu.c
++++ b/drivers/media/platform/mtk-vcu/mtk_vcu.c
+@@ -2781,6 +2781,20 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd, u
+ 	struct mtk_vcu_queue *vcu_queue =
+ 		(struct mtk_vcu_queue *)file->private_data;
+ 
++	/* agate: 4.19 32-bit vpud uses 88-byte share_obj (share_buf[80]) */
++	if (cmd == _IOWR('v', 10, char[88])) {
++		share_data32 = compat_ptr((uint32_t)arg);
++		ret = file->f_op->unlocked_ioctl(file, VCU_GET_OBJECT, (unsigned long)share_data32);
++		if (ret == 0 && clear_user((char __user *)share_data32 + sizeof(struct share_obj),
++					   88 - sizeof(struct share_obj)))
++			return -EFAULT;
++		return ret;
++	}
++	if (cmd == _IOW('v', 0, char[88])) {
++		share_data32 = compat_ptr((uint32_t)arg);
++		return file->f_op->unlocked_ioctl(file, VCU_SET_OBJECT, (unsigned long)share_data32);
++	}
++
+ 	switch (cmd) {
+ 	case COMPAT_VCU_SET_OBJECT:
+ 	case VCU_GET_OBJECT:
+diff --git a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
+index c2ee068..bed9621 100644
+--- a/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
++++ b/drivers/misc/mediatek/audio_ipi_legacy/common/framework/audio_messenger_ipi.h
+@@ -26,7 +26,7 @@
+  * =============================================================================
+  */
+ 
+-#define MAX_IPI_MSG_BUF_SIZE     (240) /* SHARE_BUF_SIZE - 16 */
++#define MAX_IPI_MSG_BUF_SIZE     (112) /* Match agate A12 audio.primary.mt6893.so ipi_msg_t (112 B) */
+ #define IPI_MSG_HEADER_SIZE      (16)
+ #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
+ 
+diff --git a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
+index ad4490f..5b3afe8 100644
+--- a/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
++++ b/drivers/power/supply/xiaomi_agate/charger/xmusb350.c
+@@ -2238,7 +2238,8 @@ static int xmusb350_charger_probe(struct i2c_client *client)
+ 	if (chip->usb_psy)
+ 		chip->mt_chg = power_supply_get_drvdata(chip->usb_psy);
+ 
+-	xmusb350_set_usbsw_state(chip, USBSW_CHG);
++	/* agate 6.12: do not force BC11 switch to CHG during probe (drops USB data/adb) */
++	xmusb350_set_usbsw_state(chip, USBSW_USB);
+ 	rc = xmusb350_parse_dt(chip);
+ 	if (rc) {
+ 		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);
