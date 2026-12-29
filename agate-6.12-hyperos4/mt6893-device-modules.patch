@@ -286,11 +286,1921 @@ index d7dde9a..ca9a842 100644
  			aw8697->is_custom_wave = 1;
  			rb_init();
  		}
+diff --git a/drivers/iommu/mtk_iommu.c b/drivers/iommu/mtk_iommu.c
+index 5ab54fc..ffbf45c 100644
+--- a/drivers/iommu/mtk_iommu.c
++++ b/drivers/iommu/mtk_iommu.c
+@@ -1723,8 +1723,12 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
+ 
+ 	if (MTK_IOMMU_HAS_FLAG(data->plat_data, IOMMU_SEC_EN) &&
+ 	    mtee_hypmmu_type2_enabled()) {
+-		pr_info("hyp-mmu type2 enabled. turn on coherent_walk\n");
+-		dom->cfg.coherent_walk = true;
++		/* agate 6.12: M4U/APU hardware walkers on mt6893 are NOT cache-coherent
++		 * with EL1 writes; leaving coherent_walk=true caused L1/L2 translation
++		 * faults (fake_pa valid in D-cache, hw_pa=0x5fffff000, int_pa=0x0) on
++		 * both 1f027000.iommu (ISP6s IMG3O) and 19015000.iommu (APU). */
++		pr_info("hyp-mmu type2 enabled. keep coherent_walk=false for PTE flush\n");
++		dom->cfg.coherent_walk = false;
+ 		register_share_region(data->plat_data);
+ 	}
+ 
+diff --git a/drivers/media/platform/mtk-jpeg/mtk_jpeg_core.c b/drivers/media/platform/mtk-jpeg/mtk_jpeg_core.c
+index 44efea7..ab669e3 100644
+--- a/drivers/media/platform/mtk-jpeg/mtk_jpeg_core.c
++++ b/drivers/media/platform/mtk-jpeg/mtk_jpeg_core.c
+@@ -1259,18 +1259,15 @@ static void mtk_jpeg_buf_finish(struct vb2_buffer *vb)
+ 		if (vb->planes[0].dbuf == NULL)
+ 			return;
+ 
+-		struct dma_buf_attachment *buf_att;
+-		struct sg_table *sgt;
+-
+-		buf_att = dma_buf_attach(vb->planes[0].dbuf,
+-			ctx->jpeg->smmu_dev);
+-
+-		sgt = dma_buf_map_attachment_unlocked(buf_att, DMA_TO_DEVICE);
+-		dma_buf_begin_cpu_access_partial(vb->planes[0].dbuf,
+-			DMA_FROM_DEVICE, vb->planes[0].data_offset,
+-			vb->planes[0].bytesused);
+-		dma_buf_unmap_attachment_unlocked(buf_att, sgt, DMA_TO_DEVICE);
+-		dma_buf_detach(vb->planes[0].dbuf, buf_att);
++		/*
++		 * Do NOT call dma_buf_map_attachment(..., DMA_TO_DEVICE) here:
++		 * on an already-mapped mtk_mm_heap buffer it cleans dirty CPU
++		 * cache lines over JPEG data HW just wrote to DRAM.
++		 * Also use full dma_buf_begin_cpu_access() rather than _partial()
++		 * to avoid dup_sg_table_by_range() missing 1 MiB / 64 KiB order
++		 * segments on large JPEGs.
++		 */
++		dma_buf_begin_cpu_access(vb->planes[0].dbuf, DMA_FROM_DEVICE);
+ 	}
+ 
+ }
+diff --git a/drivers/media/platform/mtk-jpeg/mtk_jpeg_enc_hw.c b/drivers/media/platform/mtk-jpeg/mtk_jpeg_enc_hw.c
+index 3995cbe..14841eb 100644
+--- a/drivers/media/platform/mtk-jpeg/mtk_jpeg_enc_hw.c
++++ b/drivers/media/platform/mtk-jpeg/mtk_jpeg_enc_hw.c
+@@ -144,6 +144,8 @@ void mtk_jpeg_set_enc_dst(struct mtk_jpeg_ctx *ctx, void __iomem *base,
+ 	dma_addr_offset = 0;
+ 	dma_addr_offsetmask = dma_addr & JPEG_ENC_DST_ADDR_OFFSET_MASK;
+ 	size = vb2_plane_size(dst_buf, 0);
++	if (size > ctx->dst_offset)
++		size -= ctx->dst_offset;
+ 
+ 	writel(dma_addr_offset & ~0xf, base + JPEG_ENC_OFFSET_ADDR);
+ 	writel(dma_addr_offsetmask & 0xf, base + JPEG_ENC_BYTE_OFFSET_MASK);
+diff --git a/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c b/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c
+index 1dd408f..af89577 100644
+--- a/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c
++++ b/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c
+@@ -712,6 +712,7 @@ static void mtk_vcodec_enc_remove(struct platform_device *pdev)
+ {
+ 	struct mtk_vcodec_dev *dev = platform_get_drvdata(pdev);
+ 
++	unregister_pm_notifier(&dev->pm_notifier);
+ 	venc_if_dev_ctx_deinit(dev);
+ 
+ 	mtk_unprepare_venc_emi_bw(dev);
+diff --git a/drivers/media/platform/mtk-vcodec/vdec/vdec_vcu_if.c b/drivers/media/platform/mtk-vcodec/vdec/vdec_vcu_if.c
+index 89f8d68..0715f82 100644
+--- a/drivers/media/platform/mtk-vcodec/vdec/vdec_vcu_if.c
++++ b/drivers/media/platform/mtk-vcodec/vdec/vdec_vcu_if.c
+@@ -38,6 +38,367 @@ static void handle_init_ack_msg(struct vdec_vcu_inst *vcu, struct vdec_vcu_ipi_i
+ 	mtk_v4l2_debug(0, "- vcu_inst_addr = 0x%llx", vcu->inst_addr);
+ }
+ 
++/* agate: stock 4.19 32-bit vpud uses legacy IDs and layouts (no ctx_id, status at +4, vcu_inst_addr at +4) */
++#define AP_IPIMSG_DEC_QUERY_CAP_419       0xA006
++#define VCU_IPIMSG_DEC_QUERY_CAP_DONE_419 0xB006
++
++struct vdec_ap_ipi_query_cap_419 {
++	__u32 msg_id;
++	__u32 id;
++	__u64 ap_inst_addr;
++	__u64 ap_data_addr;
++};
++
++struct vdec_vcu_ipi_query_cap_ack_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++	__u32 id;
++	__u32 pad0;
++	__u64 ap_data_addr;
++	__u32 vcu_data_addr;
++	__u32 pad1;
++};
++
++struct vdec_vcu_ipi_hdr_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++};
++
++struct vdec_vcu_ipi_init_ack_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++	__u32 vcu_inst_addr;
++	__u32 pad;
++};
++
++struct vdec_ap_ipi_cmd_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++	__u32 drain_type;
++	__u32 reserved;
++};
++
++struct vdec_ap_ipi_dec_start_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++	__u32 data[6];
++};
++
++struct vdec_ap_ipi_set_param_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++	__u32 id;
++	__u32 data[10];
++};
++
++struct mtk_video_fmt_419 {
++	__u32 fourcc;
++	__u32 type;
++	__u32 num_planes;
++};
++
++struct mtk_codec_framesizes_419 {
++	__u32 fourcc;
++	__u32 profile;
++	__u32 level;
++	struct v4l2_frmsize_stepwise stepwise;
++};
++
++static void handle_query_cap_ack_419(struct vdec_vcu_inst *vcu,
++	struct vdec_vcu_ipi_query_cap_ack_419 *msg)
++{
++	void *data;
++	int i;
++
++	if (vcu == NULL)
++		return;
++	mtk_vcodec_debug(vcu, "+ 419 ap_inst_addr = 0x%lx, vcu_data_addr = 0x%x, id = %d",
++		(uintptr_t)msg->ap_inst_addr, msg->vcu_data_addr, msg->id);
++	data = VCU_FPTR(vcu_mapping_dm_addr)(vcu->dev, msg->vcu_data_addr);
++	if (data == NULL)
++		return;
++	switch (msg->id) {
++	case GET_PARAM_VDEC_CAP_SUPPORTED_FORMATS: {
++		const struct mtk_video_fmt_419 *src = data;
++
++		for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
++			mtk_vdec_formats[i].fourcc = src[i].fourcc;
++			mtk_vdec_formats[i].type = src[i].type;
++			mtk_vdec_formats[i].num_planes = src[i].num_planes;
++			mtk_vdec_formats[i].reserved = 0;
++		}
++		break;
++	}
++	case GET_PARAM_VDEC_CAP_FRAME_SIZES: {
++		const struct mtk_codec_framesizes_419 *src = data;
++
++		for (i = 0; i < MTK_MAX_DEC_CODECS_SUPPORT; i++) {
++			mtk_vdec_framesizes[i].fourcc = src[i].fourcc;
++			mtk_vdec_framesizes[i].profile = src[i].profile;
++			mtk_vdec_framesizes[i].level = src[i].level;
++			mtk_vdec_framesizes[i].reserved = 0;
++			mtk_vdec_framesizes[i].stepwise = src[i].stepwise;
++		}
++		break;
++	}
++	case GET_PARAM_VDEC_CAP_MAX_BUF_INFO:
++		memcpy((void *)&mtk_vdec_max_buf_info, data,
++			sizeof(struct vdec_max_buf_info));
++		break;
++	case GET_PARAM_VDEC_CAP_FRAMEINTERVALS:
++		memcpy((void *)&mtk_vdec_frameintervals, data,
++			sizeof(struct mtk_video_frame_frameintervals));
++		break;
++	default:
++		break;
++	}
++}
++
++/* agate: stock 4.19 vpud vdec_vsi shadow translator + ring_fb_list 48B->24B */
++int vcu_dec_set_ctx(struct vdec_vcu_inst *vcu,
++		    struct mtk_vcodec_mem *bs,
++		    struct vdec_fb *fb);
++struct vdec_fb_entry_419 {
++	__u64 vdec_fb_va; /* +0x00 */
++	__u64 resv0;      /* +0x08 */
++	__u64 resv1;      /* +0x10 */
++	__u32 flags;      /* +0x18 */
++	__u32 resv2;      /* +0x1c */
++	__u64 timestamp;  /* +0x20 */
++	__u64 resv3;      /* +0x28 */
++}; /* 48 bytes (0x30) */
++
++struct ring_fb_list_419 {
++	struct vdec_fb_entry_419 fb_list[DEC_MAX_FB_NUM]; /* 64 * 48 = 0xc00 */
++	__u32 read_idx;  /* 0xc00 */
++	__u32 write_idx; /* 0xc04 */
++	__u32 count;     /* 0xc08 */
++	__u32 reserved;  /* 0xc0c */
++};
++
++static_assert(sizeof(struct vdec_fb_entry_419) == 48);
++static_assert(sizeof(struct ring_fb_list_419) == 0xc10);
++
++#define VDEC_VSI419_OFF_FREE_BS       0x0000
++#define VDEC_VSI419_OFF_LIST_FREE     0x0210
++#define VDEC_VSI419_OFF_LIST_DISP     0x0e20
++#define VDEC_VSI419_OFF_DPB_SZ        0x1a30
++#define VDEC_VSI419_OFF_CHANGED_INFO  0x1a34
++#define VDEC_VSI419_OFF_BS_FD         0x1a40
++#define VDEC_VSI419_OFF_FB_FD         0x1a88
++#define VDEC_VSI419_OFF_BS_VA         0x1ac8
++#define VDEC_VSI419_OFF_FB_VA         0x1ad0
++#define VDEC_VSI419_OFF_FB_NPLANES    0x1ad8
++#define VDEC_VSI419_OFF_INDEX         0x1adc
++#define VDEC_VSI419_OFF_ERROR_MAP     0x1ae0
++#define VDEC_VSI419_OFF_TIMESTAMP     0x1ae8
++#define VDEC_VSI419_OFF_PIC           0x1af8
++#define VDEC_VSI419_OFF_COLOR_DESC    0x1b34
++#define VDEC_VSI419_OFF_INPUT_DRIVEN  0x359c
++
++#define VDEC_VSI419_SLOTS 32
++struct vdec_vsi419_slot {
++	struct vdec_vcu_inst *vcu;
++	struct vdec_vsi *shadow;
++	u8 *raw;
++	u32 dbg_start_cnt;
++	u32 dbg_fb_cnt;
++	u8 synced_once;
++};
++
++static DEFINE_SPINLOCK(g_vdec_vsi419_lock);
++static struct vdec_vsi419_slot g_vdec_vsi419_slots[VDEC_VSI419_SLOTS];
++
++static struct vdec_vsi419_slot *vdec_vsi419_find(struct vdec_vcu_inst *vcu)
++{
++	unsigned long flags;
++	int k;
++	struct vdec_vsi419_slot *res = NULL;
++
++	spin_lock_irqsave(&g_vdec_vsi419_lock, flags);
++	for (k = 0; k < VDEC_VSI419_SLOTS; k++) {
++		if (g_vdec_vsi419_slots[k].vcu == vcu) {
++			res = &g_vdec_vsi419_slots[k];
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&g_vdec_vsi419_lock, flags);
++	return res;
++}
++
++static struct vdec_vsi419_slot *vdec_vsi419_alloc(struct vdec_vcu_inst *vcu,
++						  struct vdec_vsi *shadow,
++						  u8 *raw)
++{
++	unsigned long flags;
++	int k;
++	struct vdec_vsi419_slot *res = NULL;
++
++	spin_lock_irqsave(&g_vdec_vsi419_lock, flags);
++	for (k = 0; k < VDEC_VSI419_SLOTS; k++) {
++		if (g_vdec_vsi419_slots[k].vcu == vcu) {
++			g_vdec_vsi419_slots[k].shadow = shadow;
++			g_vdec_vsi419_slots[k].raw = raw;
++			g_vdec_vsi419_slots[k].dbg_start_cnt = 0;
++			g_vdec_vsi419_slots[k].dbg_fb_cnt = 0;
++			g_vdec_vsi419_slots[k].synced_once = 0;
++			res = &g_vdec_vsi419_slots[k];
++			break;
++		}
++	}
++	if (!res) for (k = 0; k < VDEC_VSI419_SLOTS; k++) {
++		if (!g_vdec_vsi419_slots[k].vcu) {
++			g_vdec_vsi419_slots[k].vcu = vcu;
++			g_vdec_vsi419_slots[k].shadow = shadow;
++			g_vdec_vsi419_slots[k].raw = raw;
++			g_vdec_vsi419_slots[k].dbg_start_cnt = 0;
++			g_vdec_vsi419_slots[k].dbg_fb_cnt = 0;
++			g_vdec_vsi419_slots[k].synced_once = 0;
++			res = &g_vdec_vsi419_slots[k];
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&g_vdec_vsi419_lock, flags);
++	return res;
++}
++
++static void vdec_vsi419_free(struct vdec_vcu_inst *vcu)
++{
++	unsigned long flags;
++	int k;
++	struct vdec_vsi *shadow = NULL;
++
++	spin_lock_irqsave(&g_vdec_vsi419_lock, flags);
++	for (k = 0; k < VDEC_VSI419_SLOTS; k++) {
++		if (g_vdec_vsi419_slots[k].vcu == vcu) {
++			shadow = g_vdec_vsi419_slots[k].shadow;
++			memset(&g_vdec_vsi419_slots[k], 0,
++			       sizeof(g_vdec_vsi419_slots[k]));
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&g_vdec_vsi419_lock, flags);
++	kfree(shadow);
++}
++
++static void vdec_vsi419_sync_ring_from_raw(struct ring_fb_list *dst,
++					   const struct ring_fb_list_419 *src)
++{
++	int k;
++
++	dst->read_idx = src->read_idx;
++	dst->write_idx = src->write_idx;
++	dst->count = src->count;
++	dst->reserved = src->reserved;
++	for (k = 0; k < DEC_MAX_FB_NUM; k++) {
++		dst->fb_list[k].vdec_fb_va = src->fb_list[k].vdec_fb_va;
++		dst->fb_list[k].timestamp = src->fb_list[k].timestamp;
++		dst->fb_list[k].field = 0;
++		dst->fb_list[k].frame_type = 0;
++		dst->fb_list[k].flags = src->fb_list[k].flags;
++	}
++}
++
++static void vdec_vsi419_sync_to_raw(struct vdec_vcu_inst *vcu)
++{
++	struct vdec_vsi419_slot *slot = vdec_vsi419_find(vcu);
++	struct vdec_vsi *sh;
++	u8 *raw;
++
++	if (!slot || !slot->shadow || !slot->raw)
++		return;
++	sh = slot->shadow;
++	raw = slot->raw;
++	*(u64 *)(raw + VDEC_VSI419_OFF_BS_VA) = sh->dec.vdec_bs_va;
++	*(u64 *)(raw + VDEC_VSI419_OFF_FB_VA) = sh->dec.vdec_fb_va;
++	*(u32 *)(raw + VDEC_VSI419_OFF_FB_NPLANES) = sh->dec.fb_num_planes;
++	*(u32 *)(raw + VDEC_VSI419_OFF_INDEX) = sh->dec.index;
++	*(u64 *)(raw + VDEC_VSI419_OFF_TIMESTAMP) = sh->dec.timestamp;
++	if (slot->synced_once) {
++		struct ring_bs_list *rbs = (struct ring_bs_list *)(raw + VDEC_VSI419_OFF_FREE_BS);
++		struct ring_fb_list_419 *rfree = (struct ring_fb_list_419 *)(raw + VDEC_VSI419_OFF_LIST_FREE);
++		struct ring_fb_list_419 *rdisp = (struct ring_fb_list_419 *)(raw + VDEC_VSI419_OFF_LIST_DISP);
++
++		rbs->read_idx = sh->list_free_bs.read_idx;
++		rbs->count = sh->list_free_bs.count;
++		rfree->read_idx = sh->list_free.read_idx;
++		rfree->count = sh->list_free.count;
++		rdisp->read_idx = sh->list_disp.read_idx;
++		rdisp->count = sh->list_disp.count;
++	}
++}
++
++static void vdec_vsi419_sync_from_raw(struct vdec_vcu_inst *vcu)
++{
++	struct vdec_vsi419_slot *slot = vdec_vsi419_find(vcu);
++	struct vdec_vsi *sh;
++	u8 *raw;
++
++	if (!slot || !slot->shadow || !slot->raw)
++		return;
++	sh = slot->shadow;
++	raw = slot->raw;
++
++	memcpy(&sh->list_free_bs, raw + VDEC_VSI419_OFF_FREE_BS,
++	       sizeof(struct ring_bs_list));
++	vdec_vsi419_sync_ring_from_raw(&sh->list_free,
++		(const struct ring_fb_list_419 *)(raw + VDEC_VSI419_OFF_LIST_FREE));
++	vdec_vsi419_sync_ring_from_raw(&sh->list_disp,
++		(const struct ring_fb_list_419 *)(raw + VDEC_VSI419_OFF_LIST_DISP));
++
++	sh->dec.dpb_sz = *(u32 *)(raw + VDEC_VSI419_OFF_DPB_SZ);
++	sh->dec.vdec_changed_info = *(u32 *)(raw + VDEC_VSI419_OFF_CHANGED_INFO);
++	sh->dec.fb_num_planes = *(u32 *)(raw + VDEC_VSI419_OFF_FB_NPLANES);
++	sh->dec.index = *(u32 *)(raw + VDEC_VSI419_OFF_INDEX);
++	sh->dec.error_map = *(u32 *)(raw + VDEC_VSI419_OFF_ERROR_MAP);
++	sh->pic.pic_w = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x00);
++	sh->pic.pic_h = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x04);
++	sh->pic.buf_w = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x08);
++	sh->pic.buf_h = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x0c);
++	memcpy(sh->pic.fb_sz, raw + VDEC_VSI419_OFF_PIC + 0x10,
++	       sizeof(sh->pic.fb_sz));
++	sh->pic.bitdepth = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x30);
++	sh->pic.layout_mode = *(u32 *)(raw + VDEC_VSI419_OFF_PIC + 0x34);
++	sh->crop.left   = *(s32 *)(raw + 0x1b78);
++	sh->crop.top    = *(s32 *)(raw + 0x1b7c);
++	sh->crop.width  = *(u32 *)(raw + 0x1b80);
++	sh->crop.height = *(u32 *)(raw + 0x1b84);
++	/* agate: HyperOS 4 gralloc allocates buf_w*buf_h*3/2 + small pad (3136320 for 1920x1088),
++	 * while stock 4.19 vpud reports fb_sz[0]=3146048 (+12608). Use exact YUV420 size for vb2 check. */
++	if (sh->pic.bitdepth == 8 && sh->pic.fb_sz[1] == 0 && sh->pic.buf_w && sh->pic.buf_h) {
++		u32 base_yuv = sh->pic.buf_w * sh->pic.buf_h * 3 / 2;
++		if (sh->pic.fb_sz[0] > base_yuv && sh->pic.fb_sz[0] <= base_yuv + 32768)
++			sh->pic.fb_sz[0] = base_yuv;
++	}
++	sh->input_driven = *(u8 *)(raw + VDEC_VSI419_OFF_INPUT_DRIVEN);
++	sh->output_async = 0;
++	sh->low_pw_mode = 0;
++	sh->pic.fourcc = vcu->ctx->q_data[MTK_Q_DATA_DST].fmt ?
++		vcu->ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc : 0;
++	slot->synced_once = 1;
++}
++
++static u32 vdec_fourcc_to_wire_id(u32 fourcc)
++{
++	switch (fourcc) {
++	case V4L2_PIX_FMT_H264:  return 2;
++	case V4L2_PIX_FMT_HEVC:  return 3;
++	case V4L2_PIX_FMT_VP8:   return 5;
++	case V4L2_PIX_FMT_VP9:   return 6;
++	case V4L2_PIX_FMT_MPEG4: return 7;
++	case V4L2_PIX_FMT_H263:  return 8;
++	case V4L2_PIX_FMT_MPEG1:
++	case V4L2_PIX_FMT_MPEG2: return 9;
++	case V4L2_PIX_FMT_VC1_ANNEX_G:
++	case V4L2_PIX_FMT_VC1_ANNEX_L: return 10;
++	case V4L2_PIX_FMT_AV1:   return 13;
++	default:                 return 2;
++	}
++}
++
+ static void handle_query_cap_ack_msg(struct vdec_vcu_inst *vcu,
+ 	struct vdec_vcu_ipi_query_cap_ack *msg)
+ {
+@@ -239,7 +600,10 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 			msg->status = -1;
+ 		ret = 1;
+ 	} else if (msg->msg_id == VCU_IPIMSG_DEC_WAITISR) {
+-		if (msg->status == MTK_VDEC_CORE)
++		struct vdec_vcu_ipi_hdr_419 *whdr = data;
++		int core_id = whdr->status;
++
++		if (core_id == MTK_VDEC_CORE)
+ 			vcodec_trace_count("VDEC_HW_CORE", 2);
+ 		else
+ 			vcodec_trace_count("VDEC_HW_LAT", 2);
+@@ -247,12 +611,12 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 		/* wait decoder done interrupt */
+ 		mtk_vdec_do_gettimeofday(&t_s);
+ 		ret = mtk_vcodec_wait_for_done_ctx(vcu->ctx,
+-			msg->status,
++			core_id,
+ 			MTK_INST_IRQ_RECEIVED,
+ 			WAIT_INTR_TIMEOUT_MS);
+ 		mtk_vdec_do_gettimeofday(&t_e);
+ 
+-		if (msg->status == MTK_VDEC_CORE)
++		if (core_id == MTK_VDEC_CORE)
+ 			vcodec_trace_count("VDEC_HW_CORE", 1);
+ 		else
+ 			vcodec_trace_count("VDEC_HW_LAT", 1);
+@@ -260,12 +624,63 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 		mtk_vcodec_perf_log("irq:%lld",
+ 			(t_e.tv_sec - t_s.tv_sec) * 1000000LL +
+ 			(t_e.tv_nsec - t_s.tv_nsec) / 1000);
+-		if (ret == -1 && msg->status == MTK_VDEC_CORE) {
++		if (ret == -1 && core_id == MTK_VDEC_CORE) {
+ 			/* dump smi when vdec core timeout */
+ 			//smi_debug_bus_hang_detect(0, "VCODEC");
+ 		}
++		whdr->status = ret;
+ 		msg->status = ret;
+ 		ret = 1;
++	} else if (msg->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_DONE_419) {
++		struct vdec_vcu_ipi_query_cap_ack_419 *ack419 = data;
++
++		vcu->failure = ack419->status;
++		if (ack419->status == 0)
++			handle_query_cap_ack_419(vcu, ack419);
++		ret = 0;
++	} else if (msg->msg_id >= VCU_IPIMSG_DEC_INIT_DONE &&
++		   msg->msg_id <= VCU_IPIMSG_DEC_DONE) {
++		struct vdec_vcu_ipi_hdr_419 *hdr419 = data;
++
++		vcu->failure = hdr419->status;
++		if (hdr419->status == 0) {
++			switch (msg->msg_id) {
++			case VCU_IPIMSG_DEC_INIT_DONE: {
++				struct vdec_vcu_ipi_init_ack_419 *init419 = data;
++				u8 *raw = VCU_FPTR(vcu_mapping_dm_addr)(vcu->dev,
++					init419->vcu_inst_addr);
++				struct vdec_vsi *shadow = kzalloc(sizeof(*shadow), GFP_KERNEL);
++
++				vcu->inst_addr = init419->vcu_inst_addr;
++				if (raw && shadow && vdec_vsi419_alloc(vcu, shadow, raw)) {
++					vcu->vsi = shadow;
++					vdec_vsi419_sync_from_raw(vcu);
++					pr_info("VDEC419_INIT_OK inst=0x%x input_driven=%u\n",
++						init419->vcu_inst_addr, shadow->input_driven);
++				} else {
++					kfree(shadow);
++					vcu->vsi = raw;
++					pr_info("VDEC419_INIT_NOSHADOW inst=0x%x raw=%p\n",
++						init419->vcu_inst_addr, raw);
++				}
++				mtk_vcodec_set_state_from(vcu->ctx, MTK_STATE_INIT, MTK_STATE_FREE);
++				break;
++			}
++			case VCU_IPIMSG_DEC_DEINIT_DONE:
++				vdec_vsi419_free(vcu);
++				vcu->vsi = NULL;
++				mtk_vcodec_set_state(vcu->ctx, MTK_STATE_FREE);
++				break;
++			case VCU_IPIMSG_DEC_START_DONE:
++			case VCU_IPIMSG_DEC_DONE:
++			case VCU_IPIMSG_DEC_RESET_DONE:
++			case VCU_IPIMSG_DEC_SET_PARAM_DONE:
++				break;
++			default:
++				break;
++			}
++		}
++		ret = 0;
+ 	} else if (msg->status == 0) {
+ 		switch (msg->msg_id) {
+ 		case VCU_IPIMSG_DEC_INIT_DONE:
+@@ -273,6 +688,8 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 			mtk_vcodec_set_state_from(vcu->ctx, MTK_STATE_INIT, MTK_STATE_FREE);
+ 			break;
+ 		case VCU_IPIMSG_DEC_DEINIT_DONE:
++			vdec_vsi419_free(vcu);
++			vcu->vsi = NULL;
+ 			mtk_vcodec_set_state(vcu->ctx, MTK_STATE_FREE);
+ 			break;
+ 		case VCU_IPIMSG_DEC_QUERY_CAP_DONE:
+@@ -377,6 +794,8 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 				vsi->dec.index = 0xFF;
+ 				mtk_vcodec_err(vcu, "Cannot get frame buffer from V4l2\n");
+ 			}
++			vcu_dec_set_ctx(vcu, NULL, pfb);
++			vdec_vsi419_sync_to_raw(vcu);
+ 			mtk_vcodec_debug(vcu, "+ FB y_fd=%llx c_fd=%llx BS fd=0x%llx index:%d vdec_fb_va:%llx,dma_addr(%llx,%llx)",
+ 				vsi->dec.fb_fd[0], vsi->dec.fb_fd[1],
+ 				vsi->dec.bs_fd, vsi->dec.index,
+@@ -405,6 +824,7 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 			ret = 1;
+ 			break;
+ 		case VCU_IPIMSG_DEC_PUT_FRAME_BUFFER:
++			vdec_vsi419_sync_from_raw(vcu);
+ 			check_error_code(inst, MTK_VDEC_CORE);
+ 			mtk_vdec_put_fb(vcu->ctx, PUT_BUFFER_CALLBACK, msg->data != 0);
+ 			ret = 1;
+@@ -439,7 +859,12 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
+ 	 */
+ 	if (msg->msg_id != VCU_IPIMSG_DEC_DEINIT_DONE) {
+ 		vcu->signaled = 1;
+-		vcu->failure = msg->status;
++		if (msg->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_DONE_419 ||
++		    (msg->msg_id >= VCU_IPIMSG_DEC_INIT_DONE &&
++		     msg->msg_id <= VCU_IPIMSG_DEC_DONE))
++			vcu->failure = ((struct vdec_vcu_ipi_hdr_419 *)data)->status;
++		else
++			vcu->failure = msg->status;
+ 	}
+ 
+ 	return ret;
+@@ -497,15 +922,14 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len)
+ 
+ static int vcodec_send_ap_ipi(struct vdec_vcu_inst *vcu, unsigned int msg_id)
+ {
+-	struct vdec_ap_ipi_cmd msg;
++	struct vdec_ap_ipi_cmd_419 msg;
+ 	int err = 0;
+ 
+ 	mtk_vcodec_debug(vcu, "+ id=%X", msg_id);
+ 
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_id = msg_id;
+-	msg.ctx_id = vcu->ctx->id;
+-	msg.vcu_inst_addr = vcu->inst_addr;
++	msg.vcu_inst_addr = (__u32)vcu->inst_addr;
+ 
+ 	err = vcodec_vcu_send_msg(vcu, &msg, sizeof(msg));
+ 	mtk_vcodec_debug(vcu, "- id=%X ret=%d", msg_id, err);
+@@ -587,8 +1011,15 @@ int vcu_dec_init(struct vdec_vcu_inst *vcu)
+ 
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_id = AP_IPIMSG_DEC_INIT;
+-	msg.ctx_id = vcu->ctx->id;
++	msg.ctx_id = vcu->ctx->dec_params.svp_mode;
+ 	msg.ap_inst_addr = (unsigned long)vcu->ctx->id;
++	{
++		u32 fourcc = vcu->ctx->q_data[MTK_Q_DATA_SRC].fmt ?
++			vcu->ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc : 0;
++		msg.reserved = vdec_fourcc_to_wire_id(fourcc);
++		pr_info("VDEC419_INIT_TX fourcc=%.4s wire_id=%u svp=%u\n",
++			(const char *)&fourcc, msg.reserved, msg.ctx_id);
++	}
+ 
+ 	mtk_vcodec_debug(vcu, "vdec_inst=%p svp_mode=%d", vcu, vcu->ctx->dec_params.svp_mode);
+ 
+@@ -604,7 +1035,7 @@ int vcu_dec_start(struct vdec_vcu_inst *vcu,
+ 	unsigned int *data, unsigned int len,
+ 	struct mtk_vcodec_mem *bs, struct vdec_fb *fb)
+ {
+-	struct vdec_ap_ipi_dec_start msg;
++	struct vdec_ap_ipi_dec_start_419 msg;
+ 	int i;
+ 	int err = 0;
+ 
+@@ -612,15 +1043,34 @@ int vcu_dec_start(struct vdec_vcu_inst *vcu,
+ 
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_id = AP_IPIMSG_DEC_START;
+-	msg.ctx_id = vcu->ctx->id;
+-	msg.vcu_inst_addr = vcu->inst_addr;
++	msg.vcu_inst_addr = (__u32)vcu->inst_addr;
+ 
+ 	for (i = 0; i < len; i++)
+ 		msg.data[i] = data[i];
+ 
+ 	mutex_lock(vcu->ctx_ipi_lock);
++	vdec_vsi419_sync_to_raw(vcu);
+ 	vcu_dec_set_ctx(vcu, bs, fb);
+ 	err = vcodec_vcu_send_msg(vcu, (void *)&msg, sizeof(msg));
++	vdec_vsi419_sync_from_raw(vcu);
++	{
++		struct vdec_vsi419_slot *slot = vdec_vsi419_find(vcu);
++
++		if (slot && slot->shadow && slot->dbg_start_cnt < 8) {
++			slot->dbg_start_cnt++;
++			pr_info("VDEC419_START #%u err=%d chg=0x%x pic=%ux%u buf=%ux%u fb_sz=%u,%u raw1b78=%u,%u,%u,%u free_bs=%u free=%u disp=%u\n",
++				slot->dbg_start_cnt, err,
++				slot->shadow->dec.vdec_changed_info,
++				slot->shadow->pic.pic_w, slot->shadow->pic.pic_h,
++				slot->shadow->pic.buf_w, slot->shadow->pic.buf_h,
++				slot->shadow->pic.fb_sz[0], slot->shadow->pic.fb_sz[1],
++				*(u32 *)(slot->raw + 0x1b78), *(u32 *)(slot->raw + 0x1b7c),
++				*(u32 *)(slot->raw + 0x1b80), *(u32 *)(slot->raw + 0x1b84),
++				slot->shadow->list_free_bs.count,
++				slot->shadow->list_free.count,
++				slot->shadow->list_disp.count);
++		}
++	}
+ 	mutex_unlock(vcu->ctx_ipi_lock);
+ 
+ 	mtk_vcodec_debug(vcu, "- ret=%d", err);
+@@ -633,6 +1083,8 @@ int vcu_dec_deinit(struct vdec_vcu_inst *vcu)
+ 
+ 	mutex_lock(vcu->ctx_ipi_lock);
+ 	err = vcodec_send_ap_ipi(vcu, AP_IPIMSG_DEC_DEINIT);
++	vdec_vsi419_free(vcu);
++	vcu->vsi = NULL;
+ 	vcu_dec_clear_ctx(vcu);
+ 	mutex_unlock(vcu->ctx_ipi_lock);
+ 
+@@ -641,18 +1093,18 @@ int vcu_dec_deinit(struct vdec_vcu_inst *vcu)
+ 
+ int vcu_dec_reset(struct vdec_vcu_inst *vcu, enum vdec_reset_type drain_type)
+ {
+-	struct vdec_ap_ipi_cmd msg;
++	struct vdec_ap_ipi_cmd_419 msg;
+ 	int err = 0;
+ 
+ 	mtk_vcodec_debug_enter(vcu);
+ 	mtk_vcodec_debug(vcu, "drain_type %d", drain_type);
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_id = AP_IPIMSG_DEC_RESET;
+-	msg.ctx_id = vcu->ctx->id;
+-	msg.vcu_inst_addr = vcu->inst_addr;
++	msg.vcu_inst_addr = (__u32)vcu->inst_addr;
+ 	msg.drain_type = drain_type;
+ 
+ 	err = vcodec_vcu_send_msg(vcu, (void *)&msg, sizeof(msg));
++	vdec_vsi419_sync_from_raw(vcu);
+ 	mtk_vcodec_debug(vcu, "- ret=%d", err);
+ 
+ 	return err;
+@@ -660,10 +1112,10 @@ int vcu_dec_reset(struct vdec_vcu_inst *vcu, enum vdec_reset_type drain_type)
+ 
+ int vcu_dec_query_cap(struct vdec_vcu_inst *vcu, unsigned int id, void *out)
+ {
+-	struct vdec_ap_ipi_query_cap msg;
++	struct vdec_ap_ipi_query_cap_419 msg;
+ 	int err = 0;
+ 
+-	mtk_vcodec_debug(vcu, "+ id=%X", AP_IPIMSG_DEC_QUERY_CAP);
++	mtk_vcodec_debug(vcu, "+ id=%X (419)", AP_IPIMSG_DEC_QUERY_CAP_419);
+ 	vcu->dev = VCU_FPTR(vcu_get_plat_device)(vcu->ctx->dev->plat_dev);
+ 	if (vcu->dev  == NULL) {
+ 		mtk_vcodec_err(vcu, "vcu device in not ready");
+@@ -680,10 +1132,10 @@ int vcu_dec_query_cap(struct vdec_vcu_inst *vcu, unsigned int id, void *out)
+ 	}
+ 
+ 	memset(&msg, 0, sizeof(msg));
+-	msg.msg_id = AP_IPIMSG_DEC_QUERY_CAP;
++	msg.msg_id = AP_IPIMSG_DEC_QUERY_CAP_419;
+ 	msg.id = id;
+-	msg.ctx_id = vcu->ctx->id;
+ 	msg.ap_inst_addr = (unsigned long)vcu->ctx->id;
++	msg.ap_data_addr = 0;
+ 
+ 	vcu_dec_set_pid(vcu);
+ 	err = vcodec_vcu_send_msg(vcu, &msg, sizeof(msg));
+@@ -694,7 +1146,7 @@ int vcu_dec_query_cap(struct vdec_vcu_inst *vcu, unsigned int id, void *out)
+ int vcu_dec_set_param(struct vdec_vcu_inst *vcu, unsigned int id, void *param,
+ 					  unsigned int size)
+ {
+-	struct vdec_ap_ipi_set_param msg;
++	struct vdec_ap_ipi_set_param_419 msg;
+ 	unsigned long *param_ptr = (unsigned long *)param;
+ 	int err = 0;
+ 	int i = 0;
+@@ -704,8 +1156,7 @@ int vcu_dec_set_param(struct vdec_vcu_inst *vcu, unsigned int id, void *param,
+ 	memset(&msg, 0, sizeof(msg));
+ 	msg.msg_id = AP_IPIMSG_DEC_SET_PARAM;
+ 	msg.id = id;
+-	msg.ctx_id = vcu->ctx->id;
+-	msg.vcu_inst_addr = vcu->inst_addr;
++	msg.vcu_inst_addr = (__u32)vcu->inst_addr;
+ 	for (i = 0; i < size; i++) {
+ 		msg.data[i] = (__u32)(*(param_ptr + i));
+ 		mtk_vcodec_debug(vcu, "msg.id = 0x%X, msg.data[%d]=%d",
+@@ -720,6 +1171,7 @@ int vcu_dec_set_param(struct vdec_vcu_inst *vcu, unsigned int id, void *param,
+ 
+ int vcu_dec_set_frame_buffer(struct vdec_vcu_inst *vcu, void *fb)
+ {
++	return 0;
+ 	int err = 0;
+ 	struct vdec_ap_ipi_set_param msg;
+ 	struct mtk_video_dec_buf *dst_buf_info = fb;
+diff --git a/drivers/media/platform/mtk-vcodec/venc/venc_vcu_if.c b/drivers/media/platform/mtk-vcodec/venc/venc_vcu_if.c
+index 15ca29b..8b5b7ae 100644
+--- a/drivers/media/platform/mtk-vcodec/venc/venc_vcu_if.c
++++ b/drivers/media/platform/mtk-vcodec/venc/venc_vcu_if.c
+@@ -26,6 +26,388 @@ static void handle_enc_init_msg(struct venc_vcu_inst *vcu, void *data)
+ 	vcu->vsi = VCU_FPTR(vcu_mapping_dm_addr)(vcu->dev, msg->vcu_inst_addr);
+ }
+ 
++/* agate: stock 4.19 32-bit vpud uses 0xC000/0xD000/0xE000 bases and legacy layouts */
++#define AP_IPIMSG_ENC_INIT_419            0xC000
++#define AP_IPIMSG_ENC_SET_PARAM_419       0xC001
++#define AP_IPIMSG_ENC_ENCODE_419          0xC002
++#define AP_IPIMSG_ENC_DEINIT_419          0xC003
++#define AP_IPIMSG_ENC_QUERY_CAP_419       0xC004
++
++#define VCU_IPIMSG_ENC_INIT_DONE_419      0xD000
++#define VCU_IPIMSG_ENC_SET_PARAM_DONE_419 0xD001
++#define VCU_IPIMSG_ENC_DEINIT_DONE_419    0xD003
++#define VCU_IPIMSG_ENC_QUERY_CAP_DONE_419 0xD004
++#define VCU_IPIMSG_ENC_ENCODE_DONE_419    0xD005
++
++#define VCU_IPIMSG_ENC_POWER_ON_419       0xE000
++#define VCU_IPIMSG_ENC_POWER_OFF_419      0xE001
++#define VCU_IPIMSG_ENC_WAIT_ISR_419       0xE002
++#define VCU_IPIMSG_ENC_PUT_BUFFER_419     0xE003
++
++struct venc_vcu_ipi_hdr_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++};
++
++struct venc_vcu_ipi_init_ack_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++	__u32 vcu_inst_addr;
++	__u32 pad;
++};
++
++struct venc_ap_ipi_query_cap_419 {
++	__u32 msg_id;
++	__u32 id;
++	__u64 ap_inst_addr;
++	__u64 ap_data_addr;
++};
++
++struct venc_vcu_ipi_query_cap_ack_419 {
++	__u32 msg_id;
++	__s32 status;
++	__u64 ap_inst_addr;
++	__u32 id;
++	__u32 pad0;
++	__u64 ap_data_addr;
++	__u32 vcu_data_addr;
++	__u32 pad1;
++};
++
++struct venc_ap_ipi_msg_set_param_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++	__u32 param_id;
++	__u32 data_item;
++	__u32 data[8];
++};
++
++struct venc_ap_ipi_msg_enc_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++	__u32 input_addr[3];
++	__u32 input_size[3];
++	__u32 bs_addr;
++	__u32 bs_size;
++	__u32 data_offset[3];
++	__u32 sec_mem_handle;
++	__u32 reserved;
++	__u8 fb_num_planes;
++	__u8 bs_mode;
++	__u8 pad[2];
++};
++
++struct venc_ap_ipi_msg_deinit_419 {
++	__u32 msg_id;
++	__u32 vcu_inst_addr;
++};
++
++/* agate: exact 4.19 vpud struct venc_vsi layout verified from libvpud_vcodec.so */
++#define VENC_MAX_FB_NUM_419 64
++
++struct venc_vsi_419 {
++	/* 0x000..0x0ff: config (0x000..0x0df) + sizeimage[8] (0x0e0..0x0ff) */
++	__u8 config_raw[0xe0];
++	__u32 sizeimage[8];
++	/* 0x100..0x70f: list_free (ring of 64 entries) */
++	__u64 venc_bs_va_list[VENC_MAX_FB_NUM_419]; /* 0x100 */
++	__u64 venc_fb_va_list[VENC_MAX_FB_NUM_419]; /* 0x300 */
++	__u32 bs_size[VENC_MAX_FB_NUM_419];         /* 0x500 */
++	__u32 is_key_frm[VENC_MAX_FB_NUM_419];      /* 0x600 */
++	__s32 read_idx;                             /* 0x700 */
++	__s32 write_idx;                            /* 0x704 */
++	__s32 count;                                /* 0x708 */
++	__s32 list_reserved;                        /* 0x70c */
++	/* 0x710..0x7c7: venc_info */
++	__u64 bs_dma;                               /* 0x710 */
++	__u64 bs_fd;                                /* 0x718 */
++	__u64 fb_dma[8];                            /* 0x720 */
++	__u64 fb_fd[8];                             /* 0x760 */
++	__u64 venc_bs_va;                           /* 0x7a0 */
++	__u64 venc_fb_va;                           /* 0x7a8 */
++	__u32 fb_num_planes;                        /* 0x7b0 */
++	__u32 index;                                /* 0x7b4 */
++	__u64 timestamp;                            /* 0x7b8 */
++	__u8 tail_reserved[0x28];                   /* 0x7c0..0x7e7 */
++};
++
++#define VENC_VSI419_SLOTS 16
++struct venc_vsi419_slot {
++	struct venc_vcu_inst *vcu;
++	struct venc_vsi *shadow;
++	struct venc_vsi_419 *raw;
++	__u32 dbg_enc_cnt;
++	__u32 dbg_put_cnt;
++};
++
++static DEFINE_SPINLOCK(g_vsi419_lock);
++static struct venc_vsi419_slot g_vsi419_slots[VENC_VSI419_SLOTS];
++
++static struct venc_vsi419_slot *vsi419_alloc_slot(struct venc_vcu_inst *vcu,
++						  struct venc_vsi *shadow)
++{
++	unsigned long flags;
++	int i;
++	struct venc_vsi419_slot *slot = NULL;
++
++	spin_lock_irqsave(&g_vsi419_lock, flags);
++	for (i = 0; i < VENC_VSI419_SLOTS; i++) {
++		if (g_vsi419_slots[i].vcu == vcu) {
++			slot = &g_vsi419_slots[i];
++			break;
++		}
++	}
++	if (!slot) {
++		for (i = 0; i < VENC_VSI419_SLOTS; i++) {
++			if (!g_vsi419_slots[i].vcu) {
++				slot = &g_vsi419_slots[i];
++				slot->vcu = vcu;
++				break;
++			}
++		}
++	}
++	if (slot) {
++		slot->shadow = shadow;
++		slot->raw = NULL;
++		slot->dbg_enc_cnt = 0;
++		slot->dbg_put_cnt = 0;
++	}
++	spin_unlock_irqrestore(&g_vsi419_lock, flags);
++	return slot;
++}
++
++static struct venc_vsi419_slot *vsi419_find_slot(struct venc_vcu_inst *vcu)
++{
++	unsigned long flags;
++	int i;
++	struct venc_vsi419_slot *slot = NULL;
++
++	spin_lock_irqsave(&g_vsi419_lock, flags);
++	for (i = 0; i < VENC_VSI419_SLOTS; i++) {
++		if (g_vsi419_slots[i].vcu == vcu) {
++			slot = &g_vsi419_slots[i];
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&g_vsi419_lock, flags);
++	return slot;
++}
++
++static struct venc_vsi *vsi419_take_slot(struct venc_vcu_inst *vcu)
++{
++	unsigned long flags;
++	int i;
++	struct venc_vsi *shadow = NULL;
++
++	spin_lock_irqsave(&g_vsi419_lock, flags);
++	for (i = 0; i < VENC_VSI419_SLOTS; i++) {
++		if (g_vsi419_slots[i].vcu == vcu) {
++			shadow = g_vsi419_slots[i].shadow;
++			g_vsi419_slots[i].vcu = NULL;
++			g_vsi419_slots[i].shadow = NULL;
++			g_vsi419_slots[i].raw = NULL;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&g_vsi419_lock, flags);
++	return shadow;
++}
++
++static inline void vsi419_put_u32(struct venc_vsi_419 *r, u32 off, u32 val)
++{
++	memcpy(r->config_raw + off, &val, sizeof(val));
++}
++
++static void sync_vsi_to_419(struct venc_vcu_inst *vcu, bool sync_config)
++{
++	struct venc_vsi419_slot *slot = vsi419_find_slot(vcu);
++	struct venc_vsi *s;
++	struct venc_vsi_419 *r;
++	int i;
++
++	BUILD_BUG_ON(offsetof(struct venc_vsi_419, read_idx) != 0x700);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_419, bs_dma) != 0x710);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_419, venc_bs_va) != 0x7a0);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_419, venc_fb_va) != 0x7a8);
++	BUILD_BUG_ON(offsetof(struct venc_vsi_419, timestamp) != 0x7b8);
++
++	if (!slot || !slot->shadow || !slot->raw)
++		return;
++	s = slot->shadow;
++	r = slot->raw;
++
++	if (sync_config) {
++		const struct venc_vcu_config *c = &s->config;
++
++		/* 0x00..0x2c match 1:1 with 6.12 */
++		vsi419_put_u32(r, 0x00, c->input_fourcc);
++		vsi419_put_u32(r, 0x04, c->bitrate);
++		vsi419_put_u32(r, 0x08, c->pic_w);
++		vsi419_put_u32(r, 0x0c, c->pic_h);
++		vsi419_put_u32(r, 0x10, c->buf_w);
++		vsi419_put_u32(r, 0x14, c->buf_h);
++		vsi419_put_u32(r, 0x18, c->gop_size);
++		vsi419_put_u32(r, 0x1c, c->intra_period);
++		vsi419_put_u32(r, 0x20, c->framerate);
++		vsi419_put_u32(r, 0x24, c->profile);
++		vsi419_put_u32(r, 0x28, c->level);
++		vsi419_put_u32(r, 0x2c, c->wfd);
++		/* 4.19 has no lowlatencywfd before operationrate */
++		vsi419_put_u32(r, 0x30, c->operationrate);
++		vsi419_put_u32(r, 0x34, c->scenario);
++		vsi419_put_u32(r, 0x38, c->prependheader);
++		vsi419_put_u32(r, 0x3c, c->bitratemode);
++		vsi419_put_u32(r, 0x40, c->roi_rc_qp);
++		vsi419_put_u32(r, 0x44, c->roion);
++		vsi419_put_u32(r, 0x48, c->heif_grid_size);
++		/* 0x4c..0x93 color_desc left zeroed (SDR default) */
++		memset(r->config_raw + 0x4c, 0, 0x48);
++		vsi419_put_u32(r, 0x94, c->max_w);
++		vsi419_put_u32(r, 0x98, c->max_h);
++		vsi419_put_u32(r, 0x9c, c->num_b_frame);
++		vsi419_put_u32(r, 0xa0, c->slbc_ready);
++		vsi419_put_u32(r, 0xa4, c->i_qp);
++		vsi419_put_u32(r, 0xa8, c->p_qp);
++		vsi419_put_u32(r, 0xac, c->b_qp);
++		vsi419_put_u32(r, 0xb0, c->svp_mode);
++		vsi419_put_u32(r, 0xb4, c->svp_is_hal_secure_handle);
++		vsi419_put_u32(r, 0xb8, c->tsvc);
++		vsi419_put_u32(r, 0xbc, c->max_qp);
++		vsi419_put_u32(r, 0xc0, c->min_qp);
++		vsi419_put_u32(r, 0xc4, c->i_p_qp_delta);
++		vsi419_put_u32(r, 0xc8, c->qp_control_mode);
++		vsi419_put_u32(r, 0xcc, c->frame_level_qp);
++		/* keep 0xd0 (u4MaxRefpNum) 0 */
++		vsi419_put_u32(r, 0xd0, 0);
++		vsi419_put_u32(r, 0xd4, 0);
++		vsi419_put_u32(r, 0xd8, c->dummynal);
++		vsi419_put_u32(r, 0xdc, 0);
++	}
++
++	r->bs_dma = s->venc.bs_dma;
++	r->bs_fd = s->venc.bs_fd;
++	for (i = 0; i < 8; i++) {
++		r->fb_dma[i] = s->venc.fb_dma[i];
++		r->fb_fd[i] = s->venc.fb_fd[i];
++	}
++	r->venc_bs_va = s->venc.venc_bs_va;
++	r->venc_fb_va = s->venc.venc_fb_va;
++	r->fb_num_planes = s->venc.fb_num_planes;
++	r->index = s->venc.index;
++	r->timestamp = s->venc.timestamp;
++	wmb();
++}
++
++static void sync_list_from_419(struct venc_vcu_inst *vcu, const char *tag)
++{
++	struct venc_vsi419_slot *slot = vsi419_find_slot(vcu);
++	struct venc_vsi *s;
++	struct venc_vsi_419 *r;
++	struct ring_input_list *dst;
++	int moved = 0;
++
++	if (!slot || !slot->shadow || !slot->raw)
++		return;
++	s = slot->shadow;
++	r = slot->raw;
++	dst = &s->list_free;
++	rmb();
++
++	while (r->count > 0 && r->count <= VENC_MAX_FB_NUM_419 &&
++	       dst->count < VENC_MAX_FB_NUM) {
++		int ri = r->read_idx;
++		int wi = dst->write_idx;
++
++		if (ri < 0 || ri >= VENC_MAX_FB_NUM_419) {
++			ri = 0;
++			r->read_idx = 0;
++		}
++		if (wi < 0 || wi >= VENC_MAX_FB_NUM) {
++			wi = 0;
++			dst->write_idx = 0;
++		}
++		dst->venc_bs_va_list[wi] = r->venc_bs_va_list[ri];
++		dst->venc_fb_va_list[wi] = r->venc_fb_va_list[ri];
++		dst->bs_size[wi] = r->bs_size[ri];
++		dst->is_key_frm[wi] = r->is_key_frm[ri];
++		dst->is_last_slice[wi] = 1;
++		dst->flags[wi] = 0;
++		vcu->bs_size = r->bs_size[ri];
++		vcu->is_key_frm = r->is_key_frm[ri];
++
++		if (slot->dbg_put_cnt < 10) {
++			slot->dbg_put_cnt++;
++			pr_info("VENC_419 %s ri=%d bs_va=%llu fb_va=%llu sz=%u key=%u\n",
++				tag, ri, r->venc_bs_va_list[ri],
++				r->venc_fb_va_list[ri], r->bs_size[ri], r->is_key_frm[ri]);
++		}
++		r->read_idx = (ri + 1 >= VENC_MAX_FB_NUM_419) ? 0 : ri + 1;
++		r->count--;
++		dst->write_idx = (wi + 1 >= VENC_MAX_FB_NUM) ? 0 : wi + 1;
++		dst->count++;
++		moved++;
++	}
++	if (moved)
++		wmb();
++}
++
++struct venc_mtk_video_fmt_419 {
++	__u32 fourcc;
++	__u32 type;
++	__u32 num_planes;
++};
++
++struct venc_mtk_codec_framesizes_419 {
++	__u32 fourcc;
++	__u32 profile;
++	__u32 level;
++	struct v4l2_frmsize_stepwise stepwise;
++};
++
++static void handle_enc_query_cap_ack_419(struct venc_vcu_inst *vcu,
++	struct venc_vcu_ipi_query_cap_ack_419 *msg)
++{
++	void *data;
++	int i;
++
++	if (vcu == NULL)
++		return;
++	mtk_vcodec_debug(vcu, "+ 419 enc ap_inst_addr = 0x%lx, vcu_data_addr = 0x%x, id = %d",
++		(uintptr_t)msg->ap_inst_addr, msg->vcu_data_addr, msg->id);
++	data = VCU_FPTR(vcu_mapping_dm_addr)(vcu->dev, msg->vcu_data_addr);
++	if (data == NULL)
++		return;
++	switch (msg->id) {
++	case GET_PARAM_VENC_CAP_SUPPORTED_FORMATS: {
++		const struct venc_mtk_video_fmt_419 *src = data;
++
++		for (i = 0; i < MTK_MAX_ENC_CODECS_SUPPORT; i++) {
++			mtk_venc_formats[i].fourcc = src[i].fourcc;
++			mtk_venc_formats[i].type = src[i].type;
++			mtk_venc_formats[i].num_planes = src[i].num_planes;
++			mtk_venc_formats[i].reserved = 0;
++		}
++		break;
++	}
++	case GET_PARAM_VENC_CAP_FRAME_SIZES: {
++		const struct venc_mtk_codec_framesizes_419 *src = data;
++
++		for (i = 0; i < MTK_MAX_ENC_CODECS_SUPPORT; i++) {
++			mtk_venc_framesizes[i].fourcc = src[i].fourcc;
++			mtk_venc_framesizes[i].profile = src[i].profile;
++			mtk_venc_framesizes[i].level = src[i].level;
++			mtk_venc_framesizes[i].reserved = 0;
++			mtk_venc_framesizes[i].stepwise = src[i].stepwise;
++		}
++		break;
++	}
++	default:
++		break;
++	}
++}
++
+ static void handle_query_cap_ack_msg(struct venc_vcu_inst *vcu,
+ 	struct venc_vcu_ipi_query_cap_ack *msg)
+ {
+@@ -215,6 +597,93 @@ int vcu_enc_ipi_handler(void *data, unsigned int len, void *priv)
+ 
+ 	ctx = vcu->ctx;
+ 	vsi = (struct venc_vsi *)vcu->vsi;
++	/* agate: handle 4.19 vpud VCU_IPIMSG_ENC_* IDs (status at +4, vcu_inst_addr at +16) */
++	{
++		struct venc_vcu_ipi_hdr_419 *hdr419 = data;
++
++		switch (hdr419->msg_id) {
++		case VCU_IPIMSG_ENC_QUERY_CAP_DONE_419: {
++			struct venc_vcu_ipi_query_cap_ack_419 *ack419 = data;
++
++			vcu->signaled = 1;
++			vcu->failure = (ack419->status != VENC_IPI_MSG_STATUS_OK) ? 1 : 0;
++			if (ack419->status == VENC_IPI_MSG_STATUS_OK)
++				handle_enc_query_cap_ack_419(vcu, ack419);
++			return 0;
++		}
++		case VCU_IPIMSG_ENC_INIT_DONE_419: {
++			struct venc_vcu_ipi_init_ack_419 *init419 = data;
++			struct venc_vsi419_slot *slot = vsi419_find_slot(vcu);
++
++			vcu->failure = (init419->status != VENC_IPI_MSG_STATUS_OK) ? 1 : 0;
++			if (init419->status == VENC_IPI_MSG_STATUS_OK) {
++				void *raw = VCU_FPTR(vcu_mapping_dm_addr)(vcu->dev,
++					init419->vcu_inst_addr);
++
++				vcu->inst_addr = init419->vcu_inst_addr;
++				if (slot && slot->shadow) {
++					slot->raw = raw;
++					vcu->vsi = slot->shadow;
++				} else {
++					vcu->vsi = raw;
++				}
++			}
++			vcu->signaled = 1;
++			return 0;
++		}
++		case VCU_IPIMSG_ENC_SET_PARAM_DONE_419:
++			current->flags |= PF_NOFREEZE;
++			vcu->failure = (hdr419->status != VENC_IPI_MSG_STATUS_OK) ? 1 : 0;
++			vcu->signaled = 1;
++			return 0;
++		case VCU_IPIMSG_ENC_ENCODE_DONE_419:
++			sync_list_from_419(vcu, "ENC_DONE");
++			vcu->failure = (hdr419->status != VENC_IPI_MSG_STATUS_OK) ? 1 : 0;
++			vcu->signaled = 1;
++			return 0;
++		case VCU_IPIMSG_ENC_DEINIT_DONE_419:
++			return 0;
++		case VCU_IPIMSG_ENC_POWER_ON_419:
++			ctx->sysram_enable = vsi->config.sysram_enable;
++			VCU_FPTR(vcu_get_gce_lock)(vcu->dev, VCU_VENC);
++			while (lock != 0) {
++				lock = venc_lock(ctx, 0, true);
++				if (lock != 0) {
++					VCU_FPTR(vcu_put_gce_lock)(vcu->dev, VCU_VENC);
++					usleep_range(1000, 2000);
++					VCU_FPTR(vcu_get_gce_lock)(vcu->dev, VCU_VENC);
++				}
++			}
++			venc_encode_prepare(ctx, hdr419->status, &flags);
++			VCU_FPTR(vcu_put_gce_lock)(vcu->dev, VCU_VENC);
++			hdr419->status = VENC_IPI_MSG_STATUS_OK;
++			return 1;
++		case VCU_IPIMSG_ENC_POWER_OFF_419:
++			VCU_FPTR(vcu_get_gce_lock)(vcu->dev, VCU_VENC);
++			ctx->sysram_enable = vsi->config.sysram_enable;
++			venc_encode_unprepare(ctx, hdr419->status, &flags);
++			venc_unlock(ctx, 0);
++			VCU_FPTR(vcu_put_gce_lock)(vcu->dev, VCU_VENC);
++			hdr419->status = VENC_IPI_MSG_STATUS_OK;
++			return 1;
++		case VCU_IPIMSG_ENC_WAIT_ISR_419: {
++			int core = hdr419->status;
++			int wret = mtk_vcodec_wait_for_done_ctx(ctx, core,
++				MTK_INST_IRQ_RECEIVED, WAIT_INTR_TIMEOUT_MS);
++			/* write irq_status/status back cleanly */
++			hdr419->status = (wret == -1) ? VENC_IPI_MSG_STATUS_FAIL : VENC_IPI_MSG_STATUS_OK;
++			return 1;
++		}
++		case VCU_IPIMSG_ENC_PUT_BUFFER_419:
++			sync_list_from_419(vcu, "PUT_BUF");
++			mtk_enc_put_buf(ctx);
++			hdr419->status = VENC_IPI_MSG_STATUS_OK;
++			return 1;
++		default:
++			break;
++		}
++	}
++
+ 	switch (msg->msg_id) {
+ 	case VCU_IPIMSG_ENC_INIT_DONE:
+ 		handle_enc_init_msg(vcu, data);
+@@ -445,14 +914,41 @@ int vcu_enc_init(struct venc_vcu_inst *vcu)
+ 	}
+ 
+ 	memset(&out, 0, sizeof(out));
+-	out.msg_id = AP_IPIMSG_ENC_INIT;
++	out.msg_id = AP_IPIMSG_ENC_INIT_419;
+ 	out.ap_inst_addr = (unsigned long)vcu->ctx->id;
+-	out.ctx_id = vcu->ctx->id;
++	/* agate: pass 4.19 vpud codec wire IPI ID (15..21) via ctx_id; mtk_vcu zeroes it */
++	{
++		u32 fourcc = vcu->ctx->q_data[MTK_Q_DATA_DST].fmt ?
++			vcu->ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc : 0;
++		switch (fourcc) {
++		case V4L2_PIX_FMT_H264:  out.ctx_id = 15; break;
++		case V4L2_PIX_FMT_HEVC:  out.ctx_id = 16; break;
++		case V4L2_PIX_FMT_HEIF:  out.ctx_id = 17; break;
++		case V4L2_PIX_FMT_VP8:   out.ctx_id = 18; break;
++		case V4L2_PIX_FMT_MPEG4: out.ctx_id = 19; break;
++		case V4L2_PIX_FMT_H263:  out.ctx_id = 21; break;
++		default:                 out.ctx_id = 15; break;
++		}
++		pr_info("VENC_INIT_419 fourcc=%.4s wire_id=%u\n",
++			(const char *)&fourcc, out.ctx_id);
++	}
++
++	{
++		struct venc_vsi *shadow = kzalloc(sizeof(*shadow), GFP_KERNEL);
+ 
++		if (!shadow)
++			return -ENOMEM;
++		if (!vsi419_alloc_slot(vcu, shadow)) {
++			kfree(shadow);
++			return -ENOMEM;
++		}
++	}
+ 	vcu_enc_set_pid(vcu);
+ 	status = vcu_enc_send_msg(vcu, &out, sizeof(out));
+ 
+ 	if (status) {
++		kfree(vsi419_take_slot(vcu));
++		vcu->vsi = NULL;
+ 		mtk_vcodec_err(vcu, "AP_IPIMSG_ENC_INIT fail");
+ 		return -EINVAL;
+ 	}
+@@ -463,16 +959,16 @@ int vcu_enc_init(struct venc_vcu_inst *vcu)
+ 
+ int vcu_enc_query_cap(struct venc_vcu_inst *vcu, unsigned int id, void *out)
+ {
+-	struct venc_ap_ipi_query_cap msg;
++	struct venc_ap_ipi_query_cap_419 msg;
+ 	int err = 0;
+ 
+-	if (sizeof(msg) > SHARE_BUF_SIZE) {
+-		mtk_vcodec_err(vcu, "venc_ap_ipi_query_cap cannot be large than %d",
+-					   SHARE_BUF_SIZE);
+-		return -EINVAL;
++	if (id != GET_PARAM_VENC_CAP_SUPPORTED_FORMATS &&
++	    id != GET_PARAM_VENC_CAP_FRAME_SIZES) {
++		mtk_vcodec_debug(vcu, "skip unsupported 419 enc cap id=%u", id);
++		return 0;
+ 	}
+ 
+-	mtk_vcodec_debug(vcu, "+ id=%X", AP_IPIMSG_ENC_QUERY_CAP);
++	mtk_vcodec_debug(vcu, "+ id=%X (419) cap=%u", AP_IPIMSG_ENC_QUERY_CAP_419, id);
+ 	vcu->dev = VCU_FPTR(vcu_get_plat_device)(vcu->ctx->dev->plat_dev);
+ 	if (vcu->dev  == NULL) {
+ 		mtk_vcodec_err(vcu, "vcu device in not ready");
+@@ -490,10 +986,10 @@ int vcu_enc_query_cap(struct venc_vcu_inst *vcu, unsigned int id, void *out)
+ 	}
+ 
+ 	memset(&msg, 0, sizeof(msg));
+-	msg.msg_id = AP_IPIMSG_ENC_QUERY_CAP;
++	msg.msg_id = AP_IPIMSG_ENC_QUERY_CAP_419;
+ 	msg.id = id;
+ 	msg.ap_inst_addr = (unsigned long)vcu->ctx->id;
+-	msg.ctx_id = vcu->ctx->id;
++	msg.ap_data_addr = 0;
+ 
+ 	vcu_enc_set_pid(vcu);
+ 	err = vcu_enc_send_msg(vcu, &msg, sizeof(msg));
+@@ -656,10 +1152,21 @@ int vcu_enc_set_param(struct venc_vcu_inst *vcu,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (vcu_enc_send_msg(vcu, &out, sizeof(out))) {
+-		mtk_vcodec_err(vcu,
+-			"AP_IPIMSG_ENC_SET_PARAM %d fail", id);
+-		return -EINVAL;
++	{
++		struct venc_ap_ipi_msg_set_param_419 out419;
++
++		memset(&out419, 0, sizeof(out419));
++		out419.msg_id = AP_IPIMSG_ENC_SET_PARAM_419;
++		out419.vcu_inst_addr = (__u32)vcu->inst_addr;
++		out419.param_id = out.param_id;
++		out419.data_item = out.data_item;
++		memcpy(out419.data, out.data, sizeof(out419.data));
++		sync_vsi_to_419(vcu, true);
++		if (vcu_enc_send_msg(vcu, &out419, sizeof(out419))) {
++			mtk_vcodec_err(vcu,
++				"AP_IPIMSG_ENC_SET_PARAM %d fail", id);
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	mtk_vcodec_debug(vcu, "id %d <-", id);
+@@ -767,7 +1274,16 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 		out_slb.data_item = 2;
+ 		out_slb.data[0] = 1; //release_slb 1
+ 		out_slb.data[1] = 0x0; //slbc_addr
+-		ret_slb = vcu_enc_send_msg(vcu, &out_slb, sizeof(out_slb));
++		{
++			struct venc_ap_ipi_msg_set_param_419 slb419;
++			memset(&slb419, 0, sizeof(slb419));
++			slb419.msg_id = AP_IPIMSG_ENC_SET_PARAM_419;
++			slb419.vcu_inst_addr = (__u32)vcu->inst_addr;
++			slb419.param_id = out_slb.param_id;
++			slb419.data_item = out_slb.data_item;
++			memcpy(slb419.data, out_slb.data, sizeof(slb419.data));
++			ret_slb = vcu_enc_send_msg(vcu, &slb419, sizeof(slb419));
++		}
+ 
+ 		if (ret_slb)
+ 			mtk_vcodec_err(vcu, "set VENC_SET_PARAM_RELEASE_SLB fail %d", ret_slb);
+@@ -823,7 +1339,16 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 			out_slb.data_item = 2;
+ 			out_slb.data[0] = 0; //release_slb 0
+ 			out_slb.data[1] = vcu->ctx->slbc_addr;
+-			ret_slb = vcu_enc_send_msg(vcu, &out_slb, sizeof(out_slb));
++			{
++			struct venc_ap_ipi_msg_set_param_419 slb419;
++			memset(&slb419, 0, sizeof(slb419));
++			slb419.msg_id = AP_IPIMSG_ENC_SET_PARAM_419;
++			slb419.vcu_inst_addr = (__u32)vcu->inst_addr;
++			slb419.param_id = out_slb.param_id;
++			slb419.data_item = out_slb.data_item;
++			memcpy(slb419.data, out_slb.data, sizeof(slb419.data));
++			ret_slb = vcu_enc_send_msg(vcu, &slb419, sizeof(slb419));
++		}
+ 			if (ret_slb) {
+ 				mtk_vcodec_err(vcu, "set VENC_SET_PARAM_RELEASE_SLB fail %d",
+ 				ret_slb);
+@@ -841,7 +1366,44 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 	}
+ 	vcu->ctx->sysram_enable = vcu->ctx->use_slbc;
+ 	vcu_enc_set_ctx(vcu, frm_buf, bs_buf);
+-	ret = vcu_enc_send_msg(vcu, &out, sizeof(out));
++	{
++		struct venc_ap_ipi_msg_enc_419 out419;
++
++		BUILD_BUG_ON(offsetof(struct venc_ap_ipi_msg_enc_419, bs_mode) != 0x3d);
++		memset(&out419, 0, sizeof(out419));
++		out419.msg_id = AP_IPIMSG_ENC_ENCODE_419;
++		out419.vcu_inst_addr = (__u32)vcu->inst_addr;
++		if (frm_buf) {
++			out419.fb_num_planes = frm_buf->num_planes;
++			for (i = 0; i < frm_buf->num_planes && i < 3; i++) {
++				out419.input_addr[i] = (__u32)frm_buf->fb_addr[i].dma_addr;
++				out419.input_size[i] = frm_buf->fb_addr[i].size;
++				out419.data_offset[i] = frm_buf->fb_addr[i].data_offset;
++			}
++		}
++		if (bs_buf) {
++			out419.bs_addr = (__u32)bs_buf->dma_addr;
++			out419.bs_size = bs_buf->size;
++		}
++		out419.sec_mem_handle = out.sec_mem_handle;
++		out419.bs_mode = bs_mode;
++		{
++			struct venc_vsi419_slot *slot = vsi419_find_slot(vcu);
++
++			if (slot && slot->dbg_enc_cnt < 10) {
++				slot->dbg_enc_cnt++;
++				pr_info("VENC_419 ENC mode=%u bs_va=%llu fb_va=%llu bs_addr=0x%x bs_sz=%u in0=0x%x sz0=%u n=%u\n",
++					bs_mode, vsi ? vsi->venc.venc_bs_va : 0ULL,
++					vsi ? vsi->venc.venc_fb_va : 0ULL,
++					out419.bs_addr, out419.bs_size,
++					out419.input_addr[0], out419.input_size[0],
++					out419.fb_num_planes);
++			}
++		}
++		sync_vsi_to_419(vcu, false);
++		ret = vcu_enc_send_msg(vcu, &out419, sizeof(out419));
++		sync_list_from_419(vcu, "ENC_RET");
++	}
+ 	mutex_unlock(vcu->ctx_ipi_lock);
+ 
+ 	if (ret) {
+@@ -858,26 +1420,21 @@ int vcu_enc_encode(struct venc_vcu_inst *vcu, unsigned int bs_mode,
+ 
+ int vcu_enc_deinit(struct venc_vcu_inst *vcu)
+ {
+-	struct venc_ap_ipi_msg_deinit out;
++	struct venc_ap_ipi_msg_deinit_419 out;
+ 	int ret = 0;
+ 
+ 	mtk_vcodec_debug_enter(vcu);
+ 
+-	if (sizeof(out) > SHARE_BUF_SIZE) {
+-		mtk_vcodec_err(vcu, "venc_ap_ipi_msg_deint cannot be large than %d",
+-					   SHARE_BUF_SIZE);
+-		return -EINVAL;
+-	}
+-
+ 	memset(&out, 0, sizeof(out));
+-	out.msg_id = AP_IPIMSG_ENC_DEINIT;
+-	out.vcu_inst_addr = vcu->inst_addr;
+-	out.ctx_id = vcu->ctx->id;
++	out.msg_id = AP_IPIMSG_ENC_DEINIT_419;
++	out.vcu_inst_addr = (__u32)vcu->inst_addr;
+ 
+ 	mutex_lock(vcu->ctx_ipi_lock);
+ 	ret = vcu_enc_send_msg(vcu, &out, sizeof(out));
+ 	vcu_enc_clear_ctx(vcu);
+ 	mutex_unlock(vcu->ctx_ipi_lock);
++	kfree(vsi419_take_slot(vcu));
++	vcu->vsi = NULL;
+ 	current->flags &= ~PF_NOFREEZE;
+ 
+ 	mtk_vcodec_debug_leave(vcu);
 diff --git a/drivers/media/platform/mtk-vcu/mtk_vcu.c b/drivers/media/platform/mtk-vcu/mtk_vcu.c
-index fea3c2f..928a2e7 100644
+index fea3c2f..8ca15d7 100644
 --- a/drivers/media/platform/mtk-vcu/mtk_vcu.c
 +++ b/drivers/media/platform/mtk-vcu/mtk_vcu.c
-@@ -2781,6 +2781,20 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd, u
+@@ -10,6 +10,8 @@
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/file.h>
++#include <linux/fdtable.h>
++#include <linux/dma-buf.h>
+ #include <linux/firmware.h>
+ #include <linux/fs.h>
+ #include <linux/init.h>
+@@ -43,6 +45,47 @@
+ #include <linux/iommu.h>
+ #endif
+ #include "mtk_vcodec_mem.h"
++
++/* agate: 4.19 vpud VENC wire IPI ID + per-frame DMA-BUF fd bridge */
++static int g_venc_wire_id = 15;
++static DEFINE_MUTEX(g_venc_fd_lock);
++static int g_venc_tmp_fds[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
++static u32 g_venc_fd_dbg_cnt;
++
++static void vcu_venc_close_tmp_fds(void)
++{
++	int k;
++
++	mutex_lock(&g_venc_fd_lock);
++	for (k = 0; k < ARRAY_SIZE(g_venc_tmp_fds); k++) {
++		int fd = g_venc_tmp_fds[k];
++
++		if (fd >= 0) {
++			close_fd(fd);
++			g_venc_tmp_fds[k] = -1;
++		}
++	}
++	mutex_unlock(&g_venc_fd_lock);
++}
++
++static int vcu_venc_install_dbuf_fd(struct dma_buf *dbuf)
++{
++	int fd;
++
++	if (!dbuf)
++		return 0;
++	get_dma_buf(dbuf);
++	fd = dma_buf_fd(dbuf, O_CLOEXEC);
++	if (fd < 0) {
++		dma_buf_put(dbuf);
++		return 0;
++	}
++	if (fd == 0 || fd >= 32767) {
++		close_fd(fd);
++		return 0;
++	}
++	return fd;
++}
+ #include <linux/dma-heap.h>
+ #include <uapi/linux/dma-heap.h>
+ #include <linux/mtk_vcu_controls.h>
+@@ -580,6 +623,165 @@ int vcu_ipi_register(struct platform_device *pdev,
+ }
+ EXPORT_SYMBOL_GPL(vcu_ipi_register);
+ 
++/* agate: 4.19 vpud VDEC wire IPI ID (2..13), msg_id shift & DMA-BUF fd bridge */
++#define VDEC419_INST_SLOTS 32
++#define VDEC419_OFF_BS_FD  0x1a40
++#define VDEC419_OFF_FB_FD  0x1a88
++struct vdec419_inst_ent {
++	u32 inst_addr;
++	u8 *raw_vsi;
++	int wire_id;
++	int bs_fd;
++	int fb_fds[64];
++	struct dma_buf *fb_dbufs[64];
++	u32 fb_fd_idx;
++};
++static DEFINE_MUTEX(g_vdec_map_lock);
++static int g_vdec_init_wire_id = 2;
++static u32 g_vdec_deinit_inst[16];
++static struct vdec419_inst_ent g_vdec_inst[VDEC419_INST_SLOTS];
++static u32 g_vdec_fd_dbg_cnt;
++
++static int vcu_vdec_find_wire_locked(u32 inst_addr)
++{
++	int k;
++
++	for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++		if (g_vdec_inst[k].inst_addr == inst_addr && inst_addr != 0)
++			return g_vdec_inst[k].wire_id;
++	}
++	return g_vdec_init_wire_id;
++}
++
++static struct vdec419_inst_ent *vcu_vdec_find_ent_locked(u32 inst_addr)
++{
++	int k;
++
++	for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++		if (g_vdec_inst[k].inst_addr == inst_addr && inst_addr != 0)
++			return &g_vdec_inst[k];
++	}
++	return NULL;
++}
++
++static void vcu_vdec_close_bs_fd(struct vdec419_inst_ent *ent)
++{
++	if (ent && ent->bs_fd > 0) {
++		close_fd(ent->bs_fd);
++		ent->bs_fd = -1;
++	}
++}
++
++static int vcu_vdec_get_fb_fd_locked(struct vdec419_inst_ent *ent, struct dma_buf *dbuf)
++{
++	int j, fd;
++	u32 sidx;
++
++	if (!ent || !dbuf)
++		return 0;
++	for (j = 0; j < 64; j++) {
++		if (ent->fb_fds[j] > 0 && ent->fb_dbufs[j] == dbuf)
++			return ent->fb_fds[j];
++	}
++	fd = vcu_venc_install_dbuf_fd(dbuf);
++	if (fd > 0) {
++		sidx = ent->fb_fd_idx++ & 63;
++		if (ent->fb_fds[sidx] > 0)
++			close_fd(ent->fb_fds[sidx]);
++		ent->fb_fds[sidx] = fd;
++		ent->fb_dbufs[sidx] = dbuf;
++	}
++	return fd;
++}
++
++static void vcu_vdec_free_ent_locked(u32 inst_addr)
++{
++	int k, j;
++
++	for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++		if (g_vdec_inst[k].inst_addr == inst_addr && inst_addr != 0) {
++			if (g_vdec_inst[k].bs_fd > 0)
++				close_fd(g_vdec_inst[k].bs_fd);
++			for (j = 0; j < 64; j++) {
++				if (g_vdec_inst[k].fb_fds[j] > 0)
++					close_fd(g_vdec_inst[k].fb_fds[j]);
++			}
++			memset(&g_vdec_inst[k], 0, sizeof(g_vdec_inst[k]));
++			break;
++		}
++	}
++}
++
++static void vcu_vdec_record_inst(struct mtk_vcu *vcu, u32 inst_addr, int wire_id)
++{
++	int k, free_idx = -1, j;
++	u8 *raw = NULL;
++
++	if (!inst_addr)
++		return;
++	raw = vcu_mapping_dm_addr(to_platform_device(vcu->dev), inst_addr);
++	mutex_lock(&g_vdec_map_lock);
++	for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++		if (g_vdec_inst[k].inst_addr == inst_addr) {
++			g_vdec_inst[k].wire_id = wire_id;
++			g_vdec_inst[k].raw_vsi = raw;
++			mutex_unlock(&g_vdec_map_lock);
++			return;
++		}
++		if (free_idx < 0 && g_vdec_inst[k].inst_addr == 0)
++			free_idx = k;
++	}
++	if (free_idx >= 0) {
++		g_vdec_inst[free_idx].inst_addr = inst_addr;
++		g_vdec_inst[free_idx].wire_id = wire_id;
++		g_vdec_inst[free_idx].raw_vsi = raw;
++		g_vdec_inst[free_idx].bs_fd = -1;
++		for (j = 0; j < 64; j++) {
++			g_vdec_inst[free_idx].fb_fds[j] = -1;
++			g_vdec_inst[free_idx].fb_dbufs[j] = NULL;
++		}
++		g_vdec_inst[free_idx].fb_fd_idx = 0;
++	}
++	mutex_unlock(&g_vdec_map_lock);
++}
++
++static int vcu_vdec_find_wire(u32 inst_addr)
++{
++	int w;
++
++	mutex_lock(&g_vdec_map_lock);
++	w = vcu_vdec_find_wire_locked(inst_addr);
++	mutex_unlock(&g_vdec_map_lock);
++	return w;
++}
++
++static u32 vcu_vdec_msg_tx_419(u32 id)
++{
++	switch (id) {
++	case 0xA002: return 0xA003; /* DEINIT */
++	case 0xA003: return 0xA004; /* RESET */
++	case 0xA004: return 0xA005; /* SET_PARAM */
++	default:     return id;
++	}
++}
++
++static u32 vcu_vdec_msg_rx_612(u32 id)
++{
++	switch (id) {
++	case 0xB003: return 0xB002; /* DEINIT_DONE */
++	case 0xB004: return 0xB003; /* RESET_DONE */
++	case 0xB005: return 0xB004; /* SET_PARAM_DONE */
++	case 0xC000: return 0xC007; /* WAITISR */
++	case 0xC001: return 0xC00B; /* GET_FRAME_BUFFER */
++	case 0xC002: return 0xC000; /* PUT_FRAME_BUFFER */
++	case 0xC003: return 0xC001; /* LOCK_CORE */
++	case 0xC004: return 0xC002; /* UNLOCK_CORE */
++	case 0xC005: return 0xC003; /* LOCK_LAT */
++	case 0xC006: return 0xC004; /* UNLOCK_LAT */
++	default:     return id;
++	}
++}
++
+ int vcu_ipi_send(struct platform_device *pdev,
+ 		 enum ipi_id id, void *buf,
+ 		 unsigned int len, void *priv)
+@@ -633,7 +835,48 @@ int vcu_ipi_send(struct platform_device *pdev,
+ 	/* send the command to VCU */
+ 	memcpy((void *)vcu->user_obj[i].share_buf, buf, len);
+ 	vcu->user_obj[i].len = len;
+-	vcu->user_obj[i].id = (int)id;
++	/* agate: stock 4.19 vpud registers venc_vcodec_msg_handler on IPI 14..21
++	 * (14=venc_common, 15=h264, 16=h265, 17=heif, 18=vp8, 19=mpeg4, 21=h263).
++	 * venc_vcu_if passes the codec wire ID in INIT (0xC000) word[1] (ctx_id). */
++	if (id == IPI_VENC_COMMON) {
++		const u32 *w = buf;
++
++		if (len >= 8 && w[0] == 0xC000 && w[1] >= 15 && w[1] <= 21) {
++			g_venc_wire_id = (int)w[1];
++			vcu->user_obj[i].id = g_venc_wire_id;
++			((u32 *)vcu->user_obj[i].share_buf)[1] = 0;
++		} else if (len >= 4 && w[0] == 0xC004) {
++			vcu->user_obj[i].id = 14;
++		} else if (len >= 4 && (w[0] == 0xC001 || w[0] == 0xC002 || w[0] == 0xC003)) {
++			vcu->user_obj[i].id = g_venc_wire_id;
++		} else {
++			vcu->user_obj[i].id = 14;
++		}
++	} else if (id == IPI_VDEC_COMMON) {
++		u32 *sw = (u32 *)vcu->user_obj[i].share_buf;
++
++		if (len >= 24 && sw[0] == 0xA000 && sw[5] >= 2 && sw[5] <= 13) {
++			g_vdec_init_wire_id = (int)sw[5];
++			vcu->user_obj[i].id = g_vdec_init_wire_id;
++			sw[5] = 0;
++		} else if (len >= 4 && sw[0] == 0xA006) {
++			vcu->user_obj[i].id = 1;
++		} else if (len >= 8 && sw[0] >= 0xA001 && sw[0] <= 0xA004) {
++			int wid = vcu_vdec_find_wire(sw[1]);
++
++			if (sw[0] == 0xA002 && wid >= 2 && wid <= 13) {
++				mutex_lock(&g_vdec_map_lock);
++				g_vdec_deinit_inst[wid] = sw[1];
++				mutex_unlock(&g_vdec_map_lock);
++			}
++			vcu->user_obj[i].id = wid;
++			sw[0] = vcu_vdec_msg_tx_419(sw[0]);
++		} else {
++			vcu->user_obj[i].id = 1;
++		}
++	} else {
++		vcu->user_obj[i].id = (int)id;
++	}
+ 	atomic_set(&vcu->ipi_got[i], 1);
+ 	atomic_set(&vcu->ipi_done[i], 0);
+ 	wake_up(&vcu->get_wq[i]);
+@@ -717,8 +960,83 @@ static int vcu_ipi_get(struct mtk_vcu *vcu, unsigned long arg)
+ 			vcu->vcuid, i, ret, __func__);
+ 		return ret;
+ 	}
+-	ret = copy_to_user(user_data_addr, &vcu->user_obj[i],
+-			   (unsigned long)sizeof(struct share_obj));
++	{
++		struct share_obj out_obj = vcu->user_obj[i];
++
++		if (out_obj.id >= 15 && out_obj.id <= 21 && out_obj.len >= 0x3e &&
++		    ((u32 *)out_obj.share_buf)[0] == 0xC002) {
++			struct vb2_buffer *src_vb = vcu->curr_src_vb[VCU_VENC];
++			struct vb2_buffer *dst_vb = vcu->curr_dst_vb[VCU_VENC];
++			u8 *sb = out_obj.share_buf;
++			u8 nplanes = sb[0x3c];
++			int bs_fd = 0, fb_fd[3] = { 0, 0, 0 }, n = 0, p;
++
++			vcu_venc_close_tmp_fds();
++			mutex_lock(&g_venc_fd_lock);
++			if (dst_vb && dst_vb->num_planes > 0 && dst_vb->planes[0].dbuf) {
++				bs_fd = vcu_venc_install_dbuf_fd(dst_vb->planes[0].dbuf);
++				if (bs_fd > 0) {
++					g_venc_tmp_fds[n++] = bs_fd;
++					((s16 *)(sb + 0x3a))[0] = (s16)bs_fd;
++				}
++			}
++			for (p = 0; p < nplanes && p < 3; p++) {
++				if (src_vb && p < (int)src_vb->num_planes &&
++				    src_vb->planes[p].dbuf) {
++					fb_fd[p] = vcu_venc_install_dbuf_fd(src_vb->planes[p].dbuf);
++					if (fb_fd[p] > 0 && n < ARRAY_SIZE(g_venc_tmp_fds)) {
++						g_venc_tmp_fds[n++] = fb_fd[p];
++						((s16 *)(sb + 0x34))[p] = (s16)fb_fd[p];
++					}
++				}
++			}
++			mutex_unlock(&g_venc_fd_lock);
++			if (g_venc_fd_dbg_cnt < 5) {
++				g_venc_fd_dbg_cnt++;
++				pr_info("VCU_ENC419_FD mode=%u n=%u bs_fd=%d fb_fd=%d,%d,%d\n",
++					sb[0x3d], nplanes, bs_fd, fb_fd[0], fb_fd[1], fb_fd[2]);
++			}
++		}
++		if (out_obj.id >= 2 && out_obj.id <= 13 && out_obj.len >= 8 &&
++		    ((u32 *)out_obj.share_buf)[0] == 0xA001) {
++			u32 inst_addr = ((u32 *)out_obj.share_buf)[1];
++			struct vb2_buffer *src_vb = vcu->curr_src_vb[VCU_VDEC];
++			struct vb2_buffer *dst_vb = vcu->curr_dst_vb[VCU_VDEC];
++			struct vdec419_inst_ent *ent;
++
++			mutex_lock(&g_vdec_map_lock);
++			ent = vcu_vdec_find_ent_locked(inst_addr);
++			if (ent && ent->raw_vsi) {
++				int bs_fd = 0, fb0_fd = 0, p;
++
++				if (src_vb && src_vb->num_planes > 0 && src_vb->planes[0].dbuf) {
++					vcu_vdec_close_bs_fd(ent);
++					bs_fd = vcu_venc_install_dbuf_fd(src_vb->planes[0].dbuf);
++					if (bs_fd > 0) {
++						ent->bs_fd = bs_fd;
++						*(u64 *)(ent->raw_vsi + VDEC419_OFF_BS_FD) = (u64)bs_fd;
++					}
++				}
++				if (dst_vb && dst_vb->num_planes > 0) {
++					for (p = 0; p < (int)dst_vb->num_planes && p < 4; p++) {
++						int fd = vcu_vdec_get_fb_fd_locked(ent, dst_vb->planes[p].dbuf);
++
++						if (p == 0)
++							fb0_fd = fd;
++						*(u64 *)(ent->raw_vsi + VDEC419_OFF_FB_FD + p * 8) = (u64)fd;
++					}
++				}
++				if (g_vdec_fd_dbg_cnt < 8) {
++					g_vdec_fd_dbg_cnt++;
++					pr_info("VCU_DEC419_STARTFD inst=0x%x bs_fd=%d fb0_fd=%d has_dst=%d\n",
++						inst_addr, bs_fd, fb0_fd, dst_vb != NULL);
++				}
++			}
++			mutex_unlock(&g_vdec_map_lock);
++		}
++		ret = copy_to_user(user_data_addr, &out_obj,
++				   (unsigned long)sizeof(struct share_obj));
++	}
+ 	if (ret != 0) {
+ 		pr_info("[VCU] %s(%d) Copy data to user failed!\n",
+ 			__func__, __LINE__);
+@@ -1948,13 +2266,35 @@ static int vcu_ipi_handler(struct mtk_vcu *vcu, unsigned long arg)
+ 	user_data_addr = (unsigned char *)arg;
+ 	ret = (long)copy_from_user(&share_buff_data, user_data_addr,
+ 		(unsigned long)sizeof(struct share_obj));
+-	if (ret != 0L || share_buff_data.id >= (int)IPI_MAX ||
++	if (ret != 0L || share_buff_data.id > 21 ||
+ 		share_buff_data.id < (int)IPI_VCU_INIT) {
+-		pr_info("[VCU] %s(%d) Copy data from user failed!\n",
+-			__func__, __LINE__);
++		pr_info("[VCU] %s(%d) Copy data from user failed! id=%d\n",
++			__func__, __LINE__, share_buff_data.id);
+ 		return -EINVAL;
+ 	}
+ 
++	/* agate: stock 4.19 vpud sends venc on 14..21 and vdec on 2..13 */
++	int orig_id = share_buff_data.id;
++	u32 orig_msg_id = (share_buff_data.len >= 4) ?
++		((u32 *)share_buff_data.share_buf)[0] : 0;
++	u32 vdec_inst_addr = 0;
++
++	if (share_buff_data.id >= 14 && share_buff_data.id <= 21) {
++		share_buff_data.id = IPI_VENC_COMMON;
++	} else if (share_buff_data.id >= 2 && share_buff_data.id <= 13) {
++		share_buff_data.id = IPI_VDEC_COMMON;
++		if (share_buff_data.len >= 4) {
++			u32 *mw = (u32 *)share_buff_data.share_buf;
++
++			if (orig_msg_id == 0xB000 && share_buff_data.len >= 20) {
++				vdec_inst_addr = mw[4];
++				if (vdec_inst_addr && ((s32)mw[1]) == 0)
++					vcu_vdec_record_inst(vcu, vdec_inst_addr, orig_id);
++			}
++			mw[0] = vcu_vdec_msg_rx_612(orig_msg_id);
++		}
++	}
++
+ 	i = ipi_id_to_inst_id(share_buff_data.id);
+ 
+ 	if (vcu->abort) {
+@@ -1968,6 +2308,49 @@ static int vcu_ipi_handler(struct mtk_vcu *vcu, unsigned long arg)
+ 		non_ack = ipi_desc[share_buff_data.id].handler(share_buff_data.share_buf,
+ 			share_buff_data.len,
+ 			ipi_desc[share_buff_data.id].priv);
++		if (share_buff_data.id == IPI_VENC_COMMON && share_buff_data.len >= 4 &&
++		    ((u32 *)share_buff_data.share_buf)[0] == 0xD005)
++			vcu_venc_close_tmp_fds();
++		if (orig_id >= 2 && orig_id <= 13 && orig_msg_id == 0xC001) {
++			struct vb2_buffer *dst_vb = vcu->curr_dst_vb[VCU_VDEC];
++			int k, p;
++
++			mutex_lock(&g_vdec_map_lock);
++			for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++				struct vdec419_inst_ent *ent = &g_vdec_inst[k];
++
++				if (!ent->raw_vsi || ent->wire_id != orig_id)
++					continue;
++				if (!dst_vb)
++					break;
++				for (p = 0; p < (int)dst_vb->num_planes && p < 4; p++) {
++					int fd = vcu_vdec_get_fb_fd_locked(ent, dst_vb->planes[p].dbuf);
++
++					*(u64 *)(ent->raw_vsi + VDEC419_OFF_FB_FD + p * 8) = (u64)fd;
++				}
++				break;
++			}
++			mutex_unlock(&g_vdec_map_lock);
++		}
++		if (orig_id >= 2 && orig_id <= 13 && orig_msg_id == 0xB003) {
++			int k;
++			u32 target;
++
++			mutex_lock(&g_vdec_map_lock);
++			target = g_vdec_deinit_inst[orig_id];
++			g_vdec_deinit_inst[orig_id] = 0;
++			if (target) {
++				vcu_vdec_free_ent_locked(target);
++			} else {
++				for (k = 0; k < VDEC419_INST_SLOTS; k++) {
++					if (g_vdec_inst[k].wire_id == orig_id && g_vdec_inst[k].inst_addr) {
++						vcu_vdec_free_ent_locked(g_vdec_inst[k].inst_addr);
++						break;
++					}
++				}
++			}
++			mutex_unlock(&g_vdec_map_lock);
++		}
+ 		if (share_buff_data.id > (int)IPI_VCU_INIT && non_ack == 0) {
+ 			vcu->ipi_id_ack[share_buff_data.id] = true;
+ 			wake_up(&vcu->ack_wq[i]);
+@@ -1976,6 +2359,9 @@ static int vcu_ipi_handler(struct mtk_vcu *vcu, unsigned long arg)
+ 	} else
+ 		dev_info(vcu->dev, "[VCU] No such ipi id = %d\n", share_buff_data.id);
+ 
++	if (orig_id >= 2 && orig_id <= 13 && share_buff_data.len >= 4)
++		((u32 *)share_buff_data.share_buf)[0] = orig_msg_id;
++	share_buff_data.id = orig_id;
+ 	ret = (long)copy_to_user(user_data_addr, &share_buff_data,
+ 		(unsigned long)sizeof(struct share_obj));
+ 	if (ret != 0L) {
+@@ -2781,6 +3167,20 @@ static long mtk_vcu_unlocked_compat_ioctl(struct file *file, unsigned int cmd, u
  	struct mtk_vcu_queue *vcu_queue =
  		(struct mtk_vcu_queue *)file->private_data;
  
@@ -423,9 +2333,10 @@ index ad4490f..5b3afe8 100644
  	if (rc) {
  		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);
 diff --git a/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c b/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
+index d5d4386..69b59d6 100644
 --- a/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
 +++ b/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
-@@ -45,7 +45,9 @@
+@@ -45,7 +45,9 @@ static struct mtk_adsp_task_attr adsp_task_attr[AUDIO_TASK_DAI_NUM] = {
  				    AUDIO_PLAYBACK_FEATURE_ID, false},
  	[AUDIO_TASK_MUSIC_ID] = {false, -1, -1, -1,
  				 AUDIO_MUSIC_FEATURE_ID, false},
@@ -437,9 +2348,10 @@ diff --git a/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control
  				       MT6885_MEMIF_AWB2,
  				       CAPTURE_UL1_FEATURE_ID, false},
 diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
+index 4d4e542..3ea5850 100644
 --- a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
 +++ b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
-@@ -94,6 +94,12 @@
+@@ -94,6 +94,12 @@ static int dsp_pcm_taskattr_init(struct platform_device *pdev)
  					__func__, dsp_id);
  				continue;
  			}
@@ -453,9 +2365,10 @@ diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c b/sound/soc/media
  				      ADSP_TASK_ATTR_DEFAULT,
  				      task_attr.default_enable);
 diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
+index 23a12ab..59145b5 100644
 --- a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
 +++ b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
-@@ -119,9 +119,10 @@
+@@ -119,9 +119,10 @@ static int dsp_playback_default_get(struct snd_kcontrol *kcontrol,
  static int dsp_captureul1_default_set(struct snd_kcontrol *kcontrol,
  					 struct snd_ctl_elem_value *ucontrol)
  {
@@ -468,3 +2381,4 @@ diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c b/sou
 +	set_task_attr(AUDIO_TASK_CAPTURE_UL1_ID, ADSP_TASK_ATTR_DEFAULT, 0);
  	return 0;
  }
+ 

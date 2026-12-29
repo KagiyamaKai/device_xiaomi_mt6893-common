@@ -4,6 +4,12 @@
 (allowx surfaceflinger_31_0 proc_perfmgr (ioctl file (0x671d)))
 (allowx appdomain proc_perfmgr (ioctl file (0x6717)))
 (allowx system_server_31_0 proc_perfmgr (ioctl file (0x6717)))
+(allow vpud_native mtk_hal_c2 (fd (use)))
+(allow vpud_native mtk_hal_camera (fd (use)))
+(allow vpud_native hal_graphics_allocator_default (fd (use)))
+(allow vpud_native cameraserver_31_0 (fd (use)))
+(allow vpud_native mediaswcodec_31_0 (fd (use)))
+(allow vpud_native appdomain (fd (use)))
 ; Replace existing typeattributeset lines in vendor_sepolicy.cil with:
 ; (typeattributeset hal_mtk_bgs_client (platform_app_31_0 priv_app_31_0))
 ; (typeattributeset hal_mtk_mmagent_client (hal_graphics_composer_default mtk_hal_pq mtk_hal_camera))
