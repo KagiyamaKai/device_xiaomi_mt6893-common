@@ -30,7 +30,7 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
 - `libgpud_shim.c` + `build_libgpud_shim.sh`: builds `vendor/lib64/libgpud_shim.so` with real `GpuAuxBlitAHardwareBuffer` (so video buffers don't break), `_ZNSt3__122__libcpp_verbose_abortEPKcz` for VNDK v31, and stubs for the 213 `gpud*` hooks imported by `lyriq`'s Mali r49p1 libs. Keep SELinux label `u:object_r:same_process_hal_file:s0`.
 - `mali_r49p1_vendor.prop`: the 56 `ro.vendor.arm.egl.*` / `ro.vendor.arm.gralloc.*` props needed by Mali r49p1.
 - `vendor_property_contexts.add`: labels for `ro.vendor.arm.egl.`, `ro.vendor.arm.gralloc.`, and `vendor.mali.`.
-- `vendor_sepolicy.cil.add`: `genfscon` entry for `11201000.usb0-role-switch`, read rule for `vendor_mtk_gpu_prop`, and `proc_perfmgr` ioctl rules (`0x6717`, `0x6718`, `0x671d`).
+- `vendor_sepolicy.cil.add`: `genfscon` entry for `11201000.usb0-role-switch`, read rule for `vendor_mtk_gpu_prop`, `proc_perfmgr` ioctl rules (`0x6717`, `0x6718`, `0x671d`), plus `hal_mtk_bgs_client += priv_app_31_0` (so `MiuiCamera` can reach `ISPHal` for `raw2yuv`/`yuv2jpeg`) and `hal_mtk_mmagent_client += mtk_hal_camera`.
 - `init.mt6893.usb.rc.snippet`: sets `sys.usb.controller` to `11201000.usb0` and writes `device` to `11201000.usb0-role-switch/role`.
 - `vendor_ramdisk.modules.load`: ramdisk load list with `agate_charger.ko` enabled after `charger_class.ko`.
 
@@ -39,7 +39,7 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
 - Reverted the two `disp_param` `genfscon` lines from `v9` — `displayfeature` already drives `crc[07]: 0` through `/dev/mi_display/disp_feature`.
 - Marked `service iorapd` as `disabled` and commented out its `PrereadEnable=true` trigger in `system_ext/etc/init/init.launch_boost.rc` (`/dev/iorap_dev` is absent on 6.12, so it was restarting every 5s).
 - Set `ro.surface_flinger.game_default_frame_rate_override=120` (`system/build.prop`) and `ro.vendor.display.default_fps=120` (`vendor/build.prop`) so games don't default to 60 Hz.
-- Set `persist.vendor.camera.sll.bypass=2` (`vendor/build.prop`) so `RawSuperlightPlugin` skips `libarcsoft_super_night_raw.so` (which only embeds `r19p0`/`r26p0`/`r32p1`/`r38p1` OpenCL blobs and `SIGBUS`es in `clSVMFree` on Mali `r49p1`).
+- Patched `vendor/lib64/com.xiaomi.plugin.rawsuperlight.so` directly (instead of relying on `persist.vendor.camera.sll.bypass=2`, which SELinux blocks `priv_app_36` from reading): force `m_BypassForDebug=2` (`0x52e4: nop`, `0x52ec: mov w0, #2`) to skip `libarcsoft_super_night_raw.so` (no Mali `r49p1` OpenCL blob), add the missing null check in `ArcsoftRawSuperlight::setSuperNightRawValue` (`0xa09c: cbz x0, 0xa0fc` + 5 `nop`s), and skip the unconditional 16–24 MB `*_arcsoftsll_output*.raw` dump (`0x6004: b 0x6048`, `0x6108: nop`).
 
 - Everything here is for the 6.12 bring-up only. The earlier HyperOS 4 ROM port bits (overlays, `ImsService`, patched `MiuiCamera`, `libion.so`, `libutils.so`, etc.) live in the ROM images, not here.
 - Credits to `akifakif32` for the MT6893 6.12 kernel/device trees and `@Sillycat_420` for the visual/blur reference.
