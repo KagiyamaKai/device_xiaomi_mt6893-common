@@ -422,3 +422,49 @@ index ad4490f..5b3afe8 100644
  	rc = xmusb350_parse_dt(chip);
  	if (rc) {
  		xm35_err("Failed to parse DT nodes, rc=%d\n", rc);
+diff --git a/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c b/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
+--- a/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
++++ b/sound/soc/mediatek/audio_dsp_legacy/mt6885/dsp-platform-mem-control.c
+@@ -45,7 +45,9 @@
+ 				    AUDIO_PLAYBACK_FEATURE_ID, false},
+ 	[AUDIO_TASK_MUSIC_ID] = {false, -1, -1, -1,
+ 				 AUDIO_MUSIC_FEATURE_ID, false},
+-	[AUDIO_TASK_CAPTURE_UL1_ID] = {true, -1,
++	/* agate 6.12: DSP_Capture_Ul1 stalls with -EBUSY / ADSP recovery 1;
++	 * default off so AudioALSA uses working direct Capture_1 (pcm 10). */
++	[AUDIO_TASK_CAPTURE_UL1_ID] = {false, -1,
+ 				       MT6885_MEMIF_VUL12,
+ 				       MT6885_MEMIF_AWB2,
+ 				       CAPTURE_UL1_FEATURE_ID, false},
+diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
+--- a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
++++ b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-pcm.c
+@@ -94,6 +94,12 @@
+ 					__func__, dsp_id);
+ 				continue;
+ 			}
++			/* agate 6.12: DT enables mtk-dsp-capture1, but DSP_Capture_Ul1
++			 * stalls with -EBUSY / ADSP recovery 1. Force 0 so capture uses Capture_1. */
++			if (dsp_id == AUDIO_TASK_CAPTURE_UL1_ID) {
++				task_attr.default_enable = 0;
++				pr_info("audiodsp: overriding DT capture_ul1 default_enable=0\n");
++			}
+ 			set_task_attr(dsp_id,
+ 				      ADSP_TASK_ATTR_DEFAULT,
+ 				      task_attr.default_enable);
+diff --git a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
+--- a/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
++++ b/sound/soc/mediatek/audio_dsp_legacy/mtk-dsp-platform-driver.c
+@@ -119,9 +119,10 @@
+ static int dsp_captureul1_default_set(struct snd_kcontrol *kcontrol,
+ 					 struct snd_ctl_elem_value *ucontrol)
+ {
+-	int val = ucontrol->value.integer.value[0];
+-
+-	set_task_attr(AUDIO_TASK_CAPTURE_UL1_ID, ADSP_TASK_ATTR_DEFAULT, val);
++	/* agate 6.12: audio-hal writes 1 at boot, but DSP_Capture_Ul1 stalls
++	 * with -EBUSY / ADSP recovery 1. Keep disabled so capture uses Capture_1. */
++	pr_info_once("audiodsp: forcing dsp_captureul1_default_en=0 (using Capture_1)\n");
++	set_task_attr(AUDIO_TASK_CAPTURE_UL1_ID, ADSP_TASK_ATTR_DEFAULT, 0);
+ 	return 0;
+ }
