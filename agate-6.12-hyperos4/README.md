@@ -20,6 +20,7 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
   - `xmusb350.c`: switch probe default from `USBSW_CHG` to `USBSW_USB` so `agate_charger.ko` stops killing USB data/adb on probe.
   - `mtk_vcu.c`: handle 32-bit `vpud`'s 88-byte `share_obj` ioctls (`0xc058760a` / `0x40587600`) in `mtk_vcu_unlocked_compat_ioctl()` and clear the trailing 16 bytes on get. Kills the `[VCU] Invalid cmd_number` / `ipi get return -1` log flood.
   - `adsp_logger.c`, `adsp_platform_driver.c`: cap logger resync retries to 3 per core so it doesn't loop at 10 Hz forever, and lower `done elapse` from `pr_info` to `pr_debug`.
+  - `sound/soc/mediatek/audio_dsp_legacy/{mt6885/dsp-platform-mem-control.c,mtk-dsp-pcm.c,mtk-dsp-platform-driver.c}`: force `AUDIO_TASK_CAPTURE_UL1_ID` `default_enable = 0` (table default, after DT `mtk-dsp-capture1` read, and in `dsp_captureul1_default_set()`) so mic/Gemini/SoundRecorder use direct `Capture_1` (`pcm 10`) instead of stalling on `DSP_Capture_Ul1` (`-EBUSY` / `ADSP recovery 1`).
   - Rebuild `snd-soc-audiodsp-common.ko` and `snd-soc-mtk-common.ko` against the 112-byte `audio_messenger_ipi.h` so their CRCs match `audio_ipi.ko` and `mt6885-mt6359p` registers on boot.
 - `mt6893-modules.patch`:
   - `connectivity/wlan/core/gen4m/build/connac2x/6893/Makefile`: don't prepend `$(KERNEL_SRC)/` when `M=` is already an absolute path.
@@ -37,7 +38,8 @@ Verified working: 120 Hz display, Mali r49p1 GLES, dual SIM (5G + VoLTE), Wi-Fi,
 
 - Reverted the two `disp_param` `genfscon` lines from `v9` — `displayfeature` already drives `crc[07]: 0` through `/dev/mi_display/disp_feature`.
 - Marked `service iorapd` as `disabled` and commented out its `PrereadEnable=true` trigger in `system_ext/etc/init/init.launch_boost.rc` (`/dev/iorap_dev` is absent on 6.12, so it was restarting every 5s).
-- For MLBB 120 Hz on Android 17 (default `ro.surface_flinger.game_default_frame_rate_override=60`): `cmd game set --fps 120 com.mobile.legends` + `cmd game mode custom com.mobile.legends`.
+- Set `ro.surface_flinger.game_default_frame_rate_override=120` (`system/build.prop`) and `ro.vendor.display.default_fps=120` (`vendor/build.prop`) so games don't default to 60 Hz.
+- Set `persist.vendor.camera.sll.bypass=2` (`vendor/build.prop`) so `RawSuperlightPlugin` skips `libarcsoft_super_night_raw.so` (which only embeds `r19p0`/`r26p0`/`r32p1`/`r38p1` OpenCL blobs and `SIGBUS`es in `clSVMFree` on Mali `r49p1`).
 
 - Everything here is for the 6.12 bring-up only. The earlier HyperOS 4 ROM port bits (overlays, `ImsService`, patched `MiuiCamera`, `libion.so`, `libutils.so`, etc.) live in the ROM images, not here.
 - Credits to `akifakif32` for the MT6893 6.12 kernel/device trees and `@Sillycat_420` for the visual/blur reference.
