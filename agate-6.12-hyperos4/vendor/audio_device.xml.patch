@@ -1,0 +1,17 @@
+--- /root/agate_k612/backup_v13x/audio_device.xml.v13w	2009-01-01 08:00:00.000000000 +0800
++++ /root/agate_k612/vendor_k612/etc/audio_device.xml	2026-12-30 08:13:02.242054988 +0800
+@@ -1874,12 +1874,14 @@
+             <kctl name="UL5_CH2 ADDA_UL_CH2" value="0" />
+         </path>
+         <path name="ultrasound-proximity" value="turnon">
++            <kctl name="Ultrasound Microphone Index" value="1" />
+             <kctl name="Ultrasound Mode" value="980" />
+         </path>
+         <path name="ultrasound-proximity" value="turnoff">
+             <kctl name="Ultrasound Mode" value="0"  />
+         </path>
+         <path name="ultrasound-proximity-speaker" value="turnon">
++            <kctl name="Ultrasound Microphone Index" value="1" />
+             <kctl name="Ultrasound Mode" value="981" />
+         </path>
+         <path name="ultrasound-proximity-speaker" value="turnoff">

@@ -350,6 +350,60 @@ index 3995cbe..14841eb 100644
  
  	writel(dma_addr_offset & ~0xf, base + JPEG_ENC_OFFSET_ADDR);
  	writel(dma_addr_offsetmask & 0xf, base + JPEG_ENC_BYTE_OFFSET_MASK);
+diff --git a/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c b/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c
+index e523370..a9f1528 100644
+--- a/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c
++++ b/drivers/media/platform/mtk-vcodec/mtk_vcodec_dec.c
+@@ -1009,7 +1009,8 @@ static struct vb2_buffer *get_display_buffer(struct mtk_vcodec_ctx *ctx,
+ 			dstbuf->vb.flags, dstbuf->vb.field, dstbuf->vb.vb2_buf.timestamp);
+ 
+ 		mtk_vdec_lpw_set_ts(ctx, dstbuf->vb.vb2_buf.timestamp);
+-		v4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);
++		if (dstbuf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
++			v4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);
+ 		ctx->decoded_frame_cnt++;
+ 	}
+ 	mutex_unlock(&ctx->buf_lock);
+@@ -1112,7 +1113,8 @@ static struct vb2_v4l2_buffer *get_free_buffer(struct mtk_vcodec_ctx *ctx)
+ 				dstbuf->vb.flags |= V4L2_BUF_FLAG_LAST;
+ 				for (i = 0; i < free_frame_buffer->num_planes; i++)
+ 					vb2_set_plane_payload(&dstbuf->vb.vb2_buf, i, 0);
+-				v4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);
++				if (dstbuf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
++					v4l2_m2m_buf_done(&dstbuf->vb, VB2_BUF_STATE_DONE);
+ 			} else if (free_frame_buffer->status == FB_ST_FREE) {
+ 				/*
+ 				 * After decode sps/pps or non-display buffer, we don't
+@@ -1230,7 +1232,8 @@ static struct vb2_buffer *get_free_bs_buffer(struct mtk_vcodec_ctx *ctx,
+ 
+ 	if (srcbuf->vb.flags & V4L2_BUF_FLAG_OUTPUT_NOT_GENERATED)
+ 		mtk_vdec_ts_remove_last(ctx);
+-	v4l2_m2m_buf_done(&srcbuf->vb, VB2_BUF_STATE_DONE);
++	if (srcbuf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
++		v4l2_m2m_buf_done(&srcbuf->vb, VB2_BUF_STATE_DONE);
+ 
+ 	return &srcbuf->vb.vb2_buf;
+ }
+@@ -1913,7 +1916,8 @@ static void mkt_vdec_put_eos_fb(struct mtk_vcodec_ctx *ctx, bool need_put_eos, b
+ 			dst_buf_info->used = false;
+ 		}
+ 		mutex_unlock(&ctx->buf_lock);
+-		v4l2_m2m_buf_done(&dst_buf_info->vb, VB2_BUF_STATE_DONE);
++		if (dst_buf_info->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
++			v4l2_m2m_buf_done(&dst_buf_info->vb, VB2_BUF_STATE_DONE);
+ 	}
+ 
+ 	if (need_stop_play)
+@@ -3490,6 +3494,9 @@ static int vidioc_enum_fmt(struct mtk_vcodec_ctx *ctx, struct v4l2_fmtdesc *f,
+ 		f->flags |= V4L2_FMT_FLAG_DYN_RESOLUTION;
+ 
+ 	v4l_fill_mtk_fmtdesc(f);
++	if (!f->description[0])
++		snprintf(f->description, sizeof(f->description), "%p4cc",
++			 &f->pixelformat);
+ 
+ 	return 0;
+ }
 diff --git a/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c b/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c
 index 1dd408f..af89577 100644
 --- a/drivers/media/platform/mtk-vcodec/mtk_vcodec_enc_drv.c
@@ -2298,6 +2352,20 @@ index c2ee068..bed9621 100644
  #define IPI_MSG_HEADER_SIZE      (16)
  #define MAX_IPI_MSG_PAYLOAD_SIZE (MAX_IPI_MSG_BUF_SIZE - IPI_MSG_HEADER_SIZE)
  
+diff --git a/drivers/misc/mediatek/sensor/xiaomi_agate/core/hf_sensor_io.h b/drivers/misc/mediatek/sensor/xiaomi_agate/core/hf_sensor_io.h
+index a124dce..3566cd0 100755
+--- a/drivers/misc/mediatek/sensor/xiaomi_agate/core/hf_sensor_io.h
++++ b/drivers/misc/mediatek/sensor/xiaomi_agate/core/hf_sensor_io.h
+@@ -61,7 +61,8 @@ struct hf_manager_batch {
+ 
+ struct hf_manager_cmd {
+ 	uint8_t sensor_type;
+-	uint8_t action;
++	uint8_t action : 4;
++	uint8_t down_sample : 1;
+ 	uint8_t length;
+ 	uint8_t padding[1];
+ 	int8_t data[48] __aligned(4);
 diff --git a/drivers/misc/mediatek/vow/ver02_legacy/vow.c b/drivers/misc/mediatek/vow/ver02_legacy/vow.c
 index 19bf52f..9b69a52 100644
 --- a/drivers/misc/mediatek/vow/ver02_legacy/vow.c
@@ -2379,6 +2447,52 @@ index 23a12ab..59145b5 100644
 +	 * with -EBUSY / ADSP recovery 1. Keep disabled so capture uses Capture_1. */
 +	pr_info_once("audiodsp: forcing dsp_captureul1_default_en=0 (using Capture_1)\n");
 +	set_task_attr(AUDIO_TASK_CAPTURE_UL1_ID, ADSP_TASK_ATTR_DEFAULT, 0);
+ 	return 0;
+ }
+ 
+diff --git a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-platform-driver.c b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-platform-driver.c
+index c682c12..5a31e85 100644
+--- a/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-platform-driver.c
++++ b/sound/soc/mediatek/ultrasound/ultra_scp/mtk-scp-ultra-platform-driver.c
+@@ -380,13 +380,40 @@ static int mtk_scp_ultra_param_config_set(struct snd_kcontrol *kcontrol,
+ 					  const unsigned int __user *data,
+ 					  unsigned int size)
+ {
+-	if (copy_from_user(&param_config,
++	unsigned int raw[9] = {0};
++
++	if (copy_from_user(raw,
+ 			   data,
+ 			   sizeof(struct ultra_param_config))) {
+ 		pr_info("%s() copy fail, data=%p, size=%d\n",
+ 			__func__, data, size);
+ 		return -EFAULT;
+ 	}
++	/*
++	 * Stock 4.14/4.19 32-bit audio.primary.mt6893.so sends a 7-field
++	 * struct ultra_param_config without rate_in/rate_out at [0]/[1].
++	 * Detect it cleanly (channel count <= 8 vs sample rate >= 8000)
++	 * and map it into the 9-field 6.12 layout at 48 kHz.
++	 */
++	if (raw[0] <= 8 && raw[1] <= 8 && raw[4] >= 64 && raw[5] >= 64) {
++		param_config.rate_in = 48000;
++		param_config.rate_out = 48000;
++		param_config.channel_in = raw[0];
++		param_config.channel_out = raw[1];
++		param_config.format_in = raw[2];
++		param_config.format_out = raw[3];
++		param_config.period_in_size = raw[4];
++		param_config.period_out_size = raw[5];
++		param_config.target_out_channel = raw[6];
++		pr_info("%s() mapped 4.14 cfg: rate=48000 ch=%u/%u fmt=%u/%u per=%u/%u tgt=%u\n",
++			__func__, param_config.channel_in,
++			param_config.channel_out, param_config.format_in,
++			param_config.format_out, param_config.period_in_size,
++			param_config.period_out_size,
++			param_config.target_out_channel);
++	} else {
++		memcpy(&param_config, raw, sizeof(struct ultra_param_config));
++	}
  	return 0;
  }
  

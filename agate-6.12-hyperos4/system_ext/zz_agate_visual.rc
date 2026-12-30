@@ -1,0 +1,77 @@
+# agate HOS4 v29+: full SkiaVK (SF RenderEngine + HWUI) + Mali blur flags
+service agate_pkgcache /system/bin/sh /system_ext/bin/zz_agate_pkgcache.sh
+    class core
+    user root
+    group root
+    seclabel u:r:init:s0
+    oneshot
+    disabled
+
+service agate_postboot /system/bin/sh /system_ext/bin/zz_agate_postboot.sh
+    class late_start
+    user root
+    group shell
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+
+on post-fs-data
+    setprop debug.renderengine.backend skiavk
+    setprop debug.hwui.renderer skiavk
+    setprop persist.sys.enable_systemui_mali true
+    setprop persist.sys.advanced_visual_release 4
+    setprop persist.sys.background_blur_supported true
+    setprop persist.sys.background_blur_status_default true
+    setprop persist.sys.add_blurnoise_supported true
+    setprop persist.sys.launcher_blur_supported true
+    setprop persist.sys.sf.disable_blurs false
+    setprop persist.sys.support_window_smoothcorner true
+    setprop persist.sys.support_view_smoothcorner true
+    setprop persist.sys.computility.cpulevel 6
+    setprop persist.sys.computility.gpulevel 6
+    setprop persist.sys.computilityV2.cpulevel 4
+    setprop persist.sys.computilityV2.gpulevel 4
+    setprop persist.sys.computilityV2.devicelevel 4
+    setprop persist.sys.mi_shadow_supported true
+    setprop persist.sys.support_window_mishadow true
+    setprop persist.sys.support_view_mishadow true
+    setprop persist.sys.device.freeform_hwui_shadow_supported true
+    exec_start agate_pkgcache
+
+on boot
+    setprop debug.renderengine.backend skiavk
+    setprop debug.hwui.renderer skiavk
+    setprop persist.sys.enable_systemui_mali true
+    setprop persist.sys.advanced_visual_release 4
+    setprop persist.sys.background_blur_supported true
+    setprop persist.sys.background_blur_status_default true
+    setprop persist.sys.add_blurnoise_supported true
+    setprop persist.sys.launcher_blur_supported true
+    setprop persist.sys.sf.disable_blurs false
+    setprop persist.sys.support_window_smoothcorner true
+    setprop persist.sys.support_view_smoothcorner true
+    setprop persist.sys.computility.cpulevel 6
+    setprop persist.sys.computility.gpulevel 6
+    setprop persist.sys.computilityV2.cpulevel 4
+    setprop persist.sys.computilityV2.gpulevel 4
+    setprop persist.sys.computilityV2.devicelevel 4
+    setprop persist.sys.mi_shadow_supported true
+    setprop persist.sys.support_window_mishadow true
+    setprop persist.sys.support_view_mishadow true
+    setprop persist.sys.device.freeform_hwui_shadow_supported true
+
+on property:sys.boot_completed=1
+    setprop debug.renderengine.backend skiavk
+    setprop debug.hwui.renderer skiavk
+    setprop persist.sys.enable_systemui_mali true
+    setprop persist.sys.advanced_visual_release 4
+    setprop persist.sys.computility.cpulevel 6
+    setprop persist.sys.computility.gpulevel 6
+    setprop persist.sys.computilityV2.cpulevel 4
+    setprop persist.sys.computilityV2.gpulevel 4
+    setprop persist.sys.computilityV2.devicelevel 4
+    setprop persist.sys.mi_shadow_supported true
+    setprop persist.sys.support_window_mishadow true
+    setprop persist.sys.support_view_mishadow true
+    setprop persist.sys.device.freeform_hwui_shadow_supported true
+    start agate_postboot
