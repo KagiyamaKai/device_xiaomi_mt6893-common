@@ -5,7 +5,7 @@ Keeping all the patches and vendor changes I needed to boot HyperOS 4.0.1.0 (And
 - Donor: Redmi Note 14S (`emerald_r`)
 - Ported for: Xiaomi 11T | `agate`
 
-Verified working (`super v13z2` + `boot v13_iommu` + `dtbo_k612`): 120 Hz display, Mali r49p1 GLES + SkiaVK Liquid Glass, dual SIM (5G + VoLTE), Wi-Fi (`11ax`), Bluetooth, NFC (`st21nfc`), GPS, fingerprint, audio (`mt6885-mt6359p`), **all continuous sensors (accel/gyro/mag/baro/gravity/linear/rotation)**, **Elliptic ultrasound proximity (auto mic index `0 → 1`)**, **camera (`1x`/`0.6x`/front/video/Portrait/Night/Documents)**, **5/5 HW video decoders (`H.264 1080p`, `HEVC 1080p`, `VP9 1080p`, `AV1 1080p`, `H.264 4K`)**, **neutral `MONOCHROMATIC` `#757575` Google apps theme (format-proof)**, charging + battery %, adb + MTP, no VCU/ADSP spam, no crashes.
+Verified working (`super v15` + `boot v13_iommu` + signed stock `OS1.0.17.0` `dtbo.img`): 120 Hz display, Mali r49p1 GLES + SkiaVK Liquid Glass, dual SIM (5G + VoLTE + **E911 `PackageTagsList.includes(String)` fixed**), Wi-Fi (`11ax`), Bluetooth, **NFC (`st21nfc` via `/dev/nq-nci` symlink, `mState=on`)**, GPS, fingerprint, **vibrator/haptics (`IVibrator/default` + `IVibrator/vibratorfeature`)**, audio (`mt6885-mt6359p`), **all continuous sensors (accel/gyro/mag/baro/gravity/linear/rotation)**, **Elliptic ultrasound proximity (auto mic index `0 → 1`)**, **camera (`1x`/`0.6x`/front/video/Portrait/Night/Documents)**, **5/5 HW video decoders (`H.264 1080p`, `HEVC 1080p`, `VP9 1080p`, `AV1 1080p`, `H.264 4K`) + clean HW VENC**, **idle thermals tuned (`rt_uclamp=0`, `schedutil/rate_limit_us=1000`)**, **neutral `MONOCHROMATIC` `#757575` Google apps theme (format-proof)**, charging + battery %, adb + MTP, no VCU/ADSP spam, no crashes.
 
 ## Kernel patches
 
@@ -24,6 +24,7 @@ Verified working (`super v13z2` + `boot v13_iommu` + `dtbo_k612`): 120 Hz displa
   - `vdec/vdec_vcu_if.c`: `4.19 ↔ 6.12` VDEC shadow VSI/IPI bridge (`vcu->failure` read from `hdr419->status`, `WAITISR` `core_id` at `+0x4`, `crop` at `0x1b78`, 48 B `vdec_fb_entry_419` with `static_assert`, ring `(read_idx, count)` sync-back, **and `vdec_vsi419_free(vcu)` in both the `4.19` `DEINIT_DONE` branch and `vcu_dec_deinit()`**, 32 slots).
   - `mtk_vcu.c`: handle 32-bit `vpud`'s 88-byte `share_obj` ioctls (`0xc058760a` / `0x40587600`), add `vcu_vdec_record_inst()` + 64-slot `(dbuf, fd)` cache installing `fb_fd` at `0x1a88` on both `0xA001` (`START`) and `0xC001`, track exact `deinit` `inst_addr` per wire ID (32 slots), and translate VDEC wire IDs (`2..13`) / msg IDs (`0xA002..0xA004`, `0xB003..0xB005`, `0xC000..0xC006`).
   - `mtk_vcodec_dec.c` (`v13u`): guard 4 `v4l2_m2m_buf_done()` sites (`lines 1010, 1114, 1231, 1916`) with `vb2_buf.state == VB2_BUF_STATE_ACTIVE`, and add `snprintf(f->description, sizeof(f->description), "%p4cc", &f->pixelformat)` fallback in `vidioc_enum_fmt()` (`line 3493`).
+  - `mtk_vcodec_enc.c` (`v13z4`): add matching `%p4cc` `f->description` fallback at `line 1117` so HW `screenrecord` emits zero `v4l_enum_fmt` warnings.
   - `mtk-scp-ultra-platform-driver.c` (`v13w`): 7-field 4.14 `ultra_param_config` translation for `snd-soc-mtk-scp-ultra.ko`.
   - `drivers/misc/mediatek/sensor/xiaomi_agate/core/hf_sensor_io.h` (`v13y`): split `struct hf_manager_cmd`'s `uint8_t action;` into `uint8_t action : 4; uint8_t down_sample : 1;` (`sizeof = 52`, byte-identical `__versions` CRCs). `libhfmanager.so` packs `down_sample` into bit 4 (`0x11` = `17`), which caused `[hf_manager]Unknown action 17` / `-EPERM` on every continuous sensor (accel, gyro, mag, barometer, gravity, linear accel, rotation vectors, incl. GMS).
   - `adsp_logger.c`, `adsp_platform_driver.c`: cap logger resync retries to 3 per core so it doesn't loop at 10 Hz forever, and lower `done elapse` from `pr_info` to `pr_debug`.
@@ -41,11 +42,12 @@ Verified working (`super v13z2` + `boot v13_iommu` + `dtbo_k612`): 120 Hz displa
 - `init.mt6893.usb.rc.snippet`: sets `sys.usb.controller` to `11201000.usb0` and writes `device` to `11201000.usb0-role-switch/role`.
 - `vendor_ramdisk.modules.load`: ramdisk load list with `agate_charger.ko` enabled after `charger_class.ko`.
 - `audio_device.xml.patch` (`v13x`): adds `<kctl name="Ultrasound Microphone Index" value="1" />` under both `ultrasound-proximity` (`980`) and `ultrasound-proximity-speaker` (`981`) `turnon` paths — fixes Elliptic ultrasound proximity (earpiece-facing mic on `agate` is `VUL3_R` / `AIN2`, channel `1`).
+- `vendor.xiaomi.hardware.vibratorfeature.service.xml` (`v13z3`): adds `<fqname>IVibrator/default</fqname>` alongside `IVibrator/vibratorfeature` to match the dual-registration code-cave patch in `/vendor/bin/hw/vendor.xiaomi.hardware.vibratorfeature.service` (`0x1dc60`, `PHDR[3]` `0x13c60 → 0x13cc0`), fixing Android 17 `VibratorManagerService` (`vibratorIds = [0]`) while keeping `IVibratorExt`/RichTap intact.
 
 ## System_ext files (`system_ext/`)
 
-- `zz_agate_visual.rc` (`v13z2`): SkiaVK/blur/level props; `agate_postboot` runs as `user root`, `group shell`, `seclabel u:r:shell:s0` (eliminates both fresh-format `SecurityException`s under UID `2000` and `dac_override` opening `/data/local/tmp/agate_postboot.log`); obsolete hardcoded ICCID `rm` lines removed (`v13v`).
-- `zz_agate_postboot.sh` (`v13z2`): sets `deviceLevelList`, restores `com.android.contacts` / `com.android.incallui` + `READ_PHONE_STATE`, sets `DIALER=com.android.contacts` & `SMS=com.android.mms`, runs two-pass `neutralize_theme()` replacing empty/`null`/`{}`/`preset_brand`/`0A69FE` with `MONOCHROMATIC` `#757575` (`preset_neutral`) while preserving `adaptive_icon_shape`, and falls back to `LOG=/dev/null` if the log file is unwritable.
+- `zz_agate_visual.rc` (`v15`): SkiaVK/blur/level props; `symlink /dev/st21nfc /dev/nq-nci` under `on post-fs-data` (`v15` — stock Android 17 `NQNfcNci.apk` `[6c02dd51]` checks `/dev/nq-nci` before starting `NfcService`, then talks directly to `android.hardware.nfc@1.2-service-st`, `mState=on`); `sched_util_clamp_min_rt_default=0` + `policy{0,4,7}/schedutil/rate_limit_us=1000` under `sys.boot_completed=1` (`v13z5` — stops mainline 6.12 from pinning `cpu7` at `3.0 GHz` on brief RT wakes); `agate_postboot` runs as `user root`, `group shell`, `seclabel u:r:shell:s0` (`v13z2`); obsolete hardcoded ICCID `rm` lines removed (`v13v`).
+- `zz_agate_postboot.sh` (`v13z4`): sets `deviceLevelList=v:1,c:3,g:3` (max tier accepted by `MiuiBooster.jar` regex `c:[1-3],g:[1-3]`), restores `com.android.contacts` / `com.android.incallui` + `READ_PHONE_STATE`, sets `DIALER=com.android.contacts` & `SMS=com.android.mms`, runs two-pass `neutralize_theme()` replacing empty/`null`/`{}`/`preset_brand`/`0A69FE`/`home_wallpaper+TONAL_SPOT` with `MONOCHROMATIC` `#757575` (`preset_neutral`) while preserving `adaptive_icon_shape`, and falls back to `LOG=/dev/null` if the log file is unwritable.
 
 ## Notes
 
@@ -62,12 +64,14 @@ Verified working (`super v13z2` + `boot v13_iommu` + `dtbo_k612`): 120 Hz displa
   - `0x2424f4` (`0x1a00000f → 0xea00000f`, `v13r`): eliminated `198,414` `pcm_read()` `-EPERM` errors in `AudioALSACaptureDataProviderDsp` (`task id:6`) and the `2.976708s` audio start delay on recorded videos (`start_time=0.000s–0.016s`).
   - `0x11c2ec` & `0x11c41c` (`mov r0, #0` / `0xe3a00000`, `v13w`): bypasses broken A17 HIDL `android.system.suspend@1.0` `acquire/release_wake_lock` calls that wedged `UltrasoundOutOfCallManager` (`Activation denied (Id:0 is active)`).
 - Set `vendor.mtk.vdec.frame.layout.mode=0` in `vendor/build.prop` so `vpud` uses linear `lo:0` (`fb_sz[0]=3133440 ≤ gralloc 3136320`) instead of `UFO` (`3146048`, which caused `L4_VDEC_UFO_EXT_MDP` IOMMU read faults).
+- Fixed E911 `ImsLocationHandler.isPackageInLocationSettingsWhitelist()` → `PackageTagsList.includes(String)` (`v14`/`v14b`): added `public boolean includes(String)` delegating to `containsPackageWithAllTags(String)` in `/system/framework/framework.jar` (`classes3.dex`, zipaligned), losslessly regenerated `/system/etc/boot-image.prof` via `profman` (`62,236` lines, `DIFF_LINES=0`), and rebuilt matching `arm64`/`arm` primary (31-jar) + extension (`boot-framework-adservices`, 36-jar) ART boot images (`dex2oat{64,32}` `RC=0`, zero `Dex checksum mismatch` errors). Stock `ImsService.apk` stays untouched (`[6c02dd51]`).
+- Replaced unsigned `dtbo_k612.img` (`93,529` B) with signed stock `OS1.0.17.0` `dtbo.img` (`85,904` B, `v13z4`); `vbmeta.img` stays plain (`flags=1`, no `--disable-verity --disable-verification` rewrite).
 
-## Final Build Hashes (`v13z2`)
+## Final Build Hashes (`v15`)
 
-- `super_k612_test.img` (`v13z2`, `6,526,289,260` bytes): `ea5b1f056308cef63f9f6cca27e9bf54a7ae48f409af9d3eedc13706592c4bef`
-- `boot_k612_v13_iommu_avb.img` (`v13_iommu`, `134,217,728` bytes): `477164a32d7c0c49c8a66222c57fc51f5e167a5961fbf7f5557349271edb1849`
-- `dtbo_k612.img` (`93,529` bytes): `6a706823dfcb59f8bea424499bb122cacf4e7202d53d0a5d12cd02ee6acf789`
+- `super.img` (`v15`, `6,525,171,052` bytes): `72354e437b3112d9978e44b3f1ea964f16684ae4bb440360f593e65e29e4e5b0`
+- `boot.img` (`v13_iommu`, `134,217,728` bytes): `477164a32d7c0c49c8a66222c57fc51f5e167a5961fbf7f5557349271edb1849`
+- `dtbo.img` (signed stock `OS1.0.17.0`, `85,904` bytes): `07fcc718f1968f65b578dedfb037d60322dbb6bde389c85e479b034ae9bc6a20`
 
 *(Binary images are not stored in this repo — only patches, configs, and notes.)*
 

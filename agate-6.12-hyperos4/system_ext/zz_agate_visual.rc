@@ -16,6 +16,7 @@ service agate_postboot /system/bin/sh /system_ext/bin/zz_agate_postboot.sh
     disabled
 
 on post-fs-data
+    symlink /dev/st21nfc /dev/nq-nci
     setprop debug.renderengine.backend skiavk
     setprop debug.hwui.renderer skiavk
     setprop persist.sys.enable_systemui_mali true
@@ -74,4 +75,8 @@ on property:sys.boot_completed=1
     setprop persist.sys.support_window_mishadow true
     setprop persist.sys.support_view_mishadow true
     setprop persist.sys.device.freeform_hwui_shadow_supported true
+    write /proc/sys/kernel/sched_util_clamp_min_rt_default 0
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us 1000
     start agate_postboot

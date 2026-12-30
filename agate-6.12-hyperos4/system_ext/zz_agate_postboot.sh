@@ -11,6 +11,12 @@ neutralize_theme() {
         ""|"null"|"{}"|*"preset_brand"*|*"0A69FE"*|*"0a69fe"*)
             NEED_FIX=1
             ;;
+        *"home_wallpaper"*)
+            case "$CUR_THEME" in
+                *"system_palette"*) ;;
+                *"TONAL_SPOT"*) NEED_FIX=1 ;;
+            esac
+            ;;
     esac
     if [ "$NEED_FIX" -eq 1 ]; then
         SHAPE=$(echo "$CUR_THEME" | /system/bin/sed -n 's/.*"android\.theme\.customization\.adaptive_icon_shape":"\([^"]*\)".*/\1/p')
@@ -31,7 +37,7 @@ neutralize_theme() {
 
 sleep 5
 for cmd in \
-    "settings put system deviceLevelList v:1,c:6,g:6" \
+    "settings put system deviceLevelList v:1,c:3,g:3" \
     "settings delete system delete_system_dialer_package" \
     "cmd package install-existing --user 0 com.android.contacts" \
     "cmd package install-existing --user 0 com.android.incallui" \
