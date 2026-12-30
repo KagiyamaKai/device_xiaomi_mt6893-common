@@ -76,4 +76,9 @@ Verified working (`super v15` + `boot v13_iommu` + signed stock `OS1.0.17.0` `dt
 *(Binary images are not stored in this repo — only patches, configs, and notes.)*
 
 - Everything here is for the 6.12 bring-up only. The earlier HyperOS 4 ROM port bits (overlays, `ImsService`, patched `MiuiCamera`, `libion.so`, `libutils.so`, etc.) live in the ROM images, not here.
-- Credits to `akifakif32` for the MT6893 6.12 kernel/device trees and `@Sillycat_420` for the visual/blur reference.
+## Credits
+
+- **@Sillycat_420** — Advanced Textures fix.
+- **@Turkishpatriot** (`akifakif32`) — MT6893 6.12 kernel/device trees ([akifakif32/device_xiaomi_mt6893-common](https://github.com/akifakif32/device_xiaomi_mt6893-common)).
+- **All contributors of [xiaomi-mt6893-dev/device_xiaomi_mt6893-common](https://github.com/xiaomi-mt6893-dev/device_xiaomi_mt6893-common):**
+  `rio004`, `bengris32`, `ItsVixano`, `Mashopy`, `alextrack2013`, `bgcngm`, `ziadtamer11`, `luk1337`, `mikeNG`, `claxten10`, `ChrisCatto`, `ArianK16a`, `martinliu628`, `Woomymy`, `SamarV-121`, `SebaUbuntu`, `surblazer`, `kdrag0n`, `nift4`, `basamaryan`, `me-cafebabe`, `Linux4`, `szuweilin`, `ngeoffray-ctrl`, `xboxfanj`, `edgararriagag`, `webgeek1234`, `adithya2306`, `theimpulson`, `luca020400`, `marstj`, `Astridxx`, `npjohnson`, `boedhack`, `Rickyiu`, `rpius`, `AquilesCanta`, `TheMysticle`, `TheScarastic`, `mvaisakh`, `victorhsieh`, `holio0`, `YagizErdemir06`, `zeelog`, `moetayuko`, `AbzRaider`, `adyabr`, `aleasto`, `balsini`, `aliceypkuo-blip`, `arco`, `cferris1000`, `Demon000`, `cyberknight777`, `drosen-google`, `EdwinMoq`, `ikicha`, `jiyongp`, `kevinjeon-g`, `AgentFabulous`, `leoliou-gtw`, `SENSEIIIII`.
